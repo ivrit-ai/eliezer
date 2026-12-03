@@ -2,8 +2,10 @@
 the edges taking files less the reserve, edges before RunPod, tasks handed over under
 an edges credit only, voice messages before tasks, one task per idle edge, progress
 and segments back to the app's server, retried results, lapsed task leases taken by
-another edge, a lapsed credit going back to the edges, unclaimed tasks, and the real
-edge running a file to completion (model stubbed) while taking no voice message.
+another edge, a lapsed credit going back to the edges, unclaimed tasks, background files
+(the app's shared files: the edges' idle time only, never RunPod), app servers granted
+only their own app's jobs, and the real edge running a file to completion (model
+stubbed) while taking no voice message.
 Against a throwaway Postgres; see tests/README.md."""
 
 import json
@@ -254,6 +256,52 @@ def main():
             time.sleep(0.5)
         check("a task no edge takes fails as unclaimed", t.get("error") == "unclaimed", t)
         http("POST", "/credits/done", {"handle": got["f-4"]["handle"], "status": "failed"})
+        conn.execute("DELETE FROM queue_messages")
+
+        # --- background files (shared with ivrit.ai): the edges' idle time only
+        done = lambda g: http("POST", "/credits/done", {"handle": g["handle"], "status": "done"})  # noqa: E731
+        for edge in ("gpu-1", "gpu-2"):
+            lease(edge)  # both still taking files: room for one
+        st, view = http("POST", "/credits/jobs", {"job_id": "bg-1", "owner": "s:u", "duration": 60, "background": True})
+        row = q("SELECT lane, charged FROM credit_jobs WHERE job_id = 'bg-1'")
+        check("a background file waits in a lane of its own, charged nothing, with no estimate",
+              st == 201 and row == [("file_background", False)] and "eta_seconds" not in view, (st, view, row))
+        age = q("SELECT extract(epoch FROM expires_at - sent_at)::int FROM queue_messages WHERE job_id = 'bg-1'")
+        check("...and may wait a week, not a day", age and age[0][0] >= 6 * 24 * 3600, age)
+        register("own-1", "g:own-1")
+        register("own-2", "g:own-2")
+        got = wait()
+        check("files of people's own take the edges and RunPod first",
+              {j: g["pool"] for j, g in got.items()} == {"own-1": "edges", "own-2": "runpod"}, got)
+        done(got["own-2"])
+        check("with the edges busy and RunPod free, a background file is never sent to RunPod", wait() == {})
+        done(got["own-1"])
+        register("own-3", "g:own-3")
+        got = wait()
+        check("a free edges slot goes to someone's own file before a background one",
+              set(got) == {"own-3"} and got["own-3"]["pool"] == "edges", got)
+        done(got["own-3"])
+        got = wait()
+        check("with no one's own file waiting, the background file gets the edges' idle slot",
+              set(got) == {"bg-1"} and got["bg-1"]["pool"] == "edges", got)
+        done(got["bg-1"])
+
+        # --- app servers: each granted only its own app's jobs (staging beside production)
+        st, _ = http("POST", "/credits/jobs", {"job_id": "stg-1", "owner": "g:s", "duration": 60, "charge": False,
+                                               "app": "staging"})
+        check("a job registered for an app (staging)", st == 201, st)
+        check("...is never granted to the server of no app (production)", "stg-1" not in wait())
+        st, body = http("POST", "/credits/wait", {"max": 5, "wait": 0, "byok": False, "app": "staging"})
+        grants = {g["job_id"]: g for g in body["grants"]}
+        check("...but to staging's server", set(grants) == {"stg-1"}, body)
+        done(grants["stg-1"])
+        register("prod-1", "g:p")
+        st, body = http("POST", "/credits/wait", {"max": 5, "wait": 0, "byok": False, "app": "staging"})
+        check("staging's server is never granted production's jobs", body["grants"] == [], body)
+        got = wait()
+        done(got["prod-1"])
+        st, _ = http("POST", "/credits/jobs", {"job_id": "bad-app", "owner": "g:b", "duration": 60, "app": "Staging!"})
+        check("an app name of another form -> 400", st == 400, st)
         conn.execute("DELETE FROM queue_messages")
 
         # ===== the real edge (model stubbed)
