@@ -14,7 +14,9 @@ The same table schedules the ivrit.ai app's files (credits.py). Each row has a l
 "interactive" for voice messages and clips, which the edges lease here, and the file
 lanes, granted to the app's server as credits. Both draw on pools of transcription
 capacity (credit_pools): an edge leasing for RunPod names the "runpod" pool, so voice
-messages that spill over and files share one endpoint without overfilling it.
+messages that spill over and files share one endpoint without overfilling it. An edge
+with its own GPU that takes files says so as it leases; idle, with no voice message
+waiting, it is handed a file's task instead (edge_files.py).
 """
 
 import asyncio
@@ -37,6 +39,7 @@ from starlette.background import BackgroundTask
 import analytics
 import credits
 import db
+import edge_files
 import identity
 import ivrit_app
 import limits
@@ -266,6 +269,7 @@ def init_queue_db():
         ivrit_app.init_db(cur)
         limits.init_db(cur)
         credits.init_db(cur)
+        edge_files.init_db(cur)
         conn.commit()
 
 
@@ -505,8 +509,21 @@ def _jobs_for(rows, edge, uptime, client_ip):
     return jobs
 
 
+def _try_lease_or_task(n, min_depth, edge, pool, min_wait, idle):
+    """Voice messages first; for an idle edge that takes files, a file's task when none
+    waits."""
+    rows = _try_lease(n, min_depth, edge, pool, min_wait)
+    if rows or not idle:
+        return {"rows": rows} if rows else None
+    task = edge_files.take(edge)
+    return {"task": task} if task else None
+
+
 @queue_api.post("/queue/lease")
 async def lease(request: Request, edge: str = Depends(require_edge)):
+    """{max, wait, min_depth?, min_wait?, pool?, files?, uptime_seconds}. An edge that
+    takes the app's files says files: "idle" (nothing in hand: it may be given a file's
+    task) or "busy". Answers {jobs, task}: voice messages, or else at most one task."""
     payload = await _json_body(request)
     n = max(1, min(int(payload.get("max", 1)), MAX_BATCH))
     wait = max(0, min(int(payload.get("wait", 0)), MAX_WAIT_SECONDS))
@@ -516,15 +533,22 @@ async def lease(request: Request, edge: str = Depends(require_edge)):
     if pool is not None and not isinstance(pool, str):
         raise HTTPException(status_code=400, detail="bad pool")
 
+    files = payload.get("files")
+    if files in ("idle", "busy"):
+        await run_in_threadpool(edge_files.seen, edge)
+
     # Long poll without holding a thread: each attempt runs on the threadpool, and the
     # wait between attempts is an await, so idle edges cost nothing.
-    rows = await long_poll(lambda: _try_lease(n, min_depth, edge, pool, min_wait), wait) or []
+    got = await long_poll(
+        lambda: _try_lease_or_task(n, min_depth, edge, pool, min_wait, files == "idle"), wait) or {}
+    rows = got.get("rows") or []
 
-    log.debug("lease edge=%s max=%s wait=%s min_depth=%s pool=%s -> %s", edge, n, wait, min_depth, pool, len(rows))
+    log.debug("lease edge=%s max=%s wait=%s min_depth=%s pool=%s -> %s%s", edge, n, wait, min_depth, pool,
+              len(rows), " +task" if got.get("task") else "")
     client_ip = request.client.host if request.client else None
     uptime = float(payload.get("uptime_seconds") or 0)
     jobs = await run_in_threadpool(_jobs_for, rows, edge, uptime, client_ip)
-    return {"jobs": jobs}
+    return {"jobs": jobs, "task": got.get("task")}
 
 
 def _leased(cur, handle, lock=False):

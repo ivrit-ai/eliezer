@@ -1,0 +1,5 @@
+# An edge with its own GPU that also takes the ivrit.ai app's files (whatsapp_bot.py
+# --local --files): stable-ts and speakers (pyannote), as the app's RunPod worker runs.
+python-dotenv==1.0.1
+requests
+ivrit[all]==0.2.7

@@ -12,9 +12,11 @@ and is how a cancel reaches it), and returns the credit with the outcome
 (/credits/done). If the server dies holding one, the credit lapses and is granted again
 with the backend's job id, so the job is picked up where it runs instead of restarted.
 
-The "runpod" pool is shared with the edges: an overflow edge leasing voice messages
-for RunPod names it too (queue_api._try_lease), so both never overfill the endpoint.
-A user's own endpoint is a pool of its own, "byok:<owner>", sized by the job.
+Files go to the "edges" pool first: the edges' own GPUs, whenever they have room
+beside the voice messages (edge_files.py). The "runpod" pool takes the rest; it is
+shared with the edges too, as an overflow edge leasing voice messages for RunPod names
+it (queue_api._try_lease), so both never overfill the endpoint. A user's own endpoint
+is a pool of its own, "byok:<owner>", sized by the job.
 
 Quota: a job charged to the shared endpoint is charged at registration, against the
 owner's weekly bucket (limits.py), and refunded once if it ends with no transcript.
@@ -33,6 +35,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 
 import db
+import edge_files
 import limits
 import queue_api
 
@@ -140,6 +143,7 @@ def sweep(cur):
         "DELETE FROM credit_jobs WHERE finished_at < now() - make_interval(secs => %s::double precision);",
         (KEEP_SECONDS,),
     )
+    edge_files.sweep(cur)
 
 
 def _finish(cur, job_id, status, error, duration=None, handle=None):
@@ -173,13 +177,13 @@ def _grant(cur, lanes, pool, n, holder):
           WHERE lane = ANY(%(lanes)s) AND {queue_api.LIVE} GROUP BY owner
         ),
         ranked AS (
-          SELECT q.id, q.lane, q.owner,
+          SELECT q.id, q.lane, q.owner, q.backend_ref,
                  coalesce(l.n, 0) + row_number() OVER (PARTITION BY q.owner ORDER BY q.id) AS slot,
                  coalesce((q.spec->>'max_running')::int, 1) AS cap
           FROM queue_messages q LEFT JOIN live l ON l.owner = q.owner
           WHERE {queue_api.LEASABLE} AND q.lane = ANY(%(lanes)s) AND NOT q.cancel_requested
         )
-        SELECT id, lane, owner FROM ranked WHERE slot <= cap
+        SELECT id, lane, owner, backend_ref FROM ranked WHERE slot <= cap
         ORDER BY array_position(%(lanes)s, lane), slot, id
         LIMIT 500;
         """,
@@ -190,18 +194,26 @@ def _grant(cur, lanes, pool, n, holder):
         return []
     chosen = []
     if pool:
-        capacity = _capacity(cur)
+        # LANE_CAPS are transcribe.ivrit.ai's limits on the RunPod endpoint.
+        capacity, lane_caps = (edge_files.capacity(cur), {}) if pool == edge_files.EDGES else (_capacity(cur), LANE_CAPS)
         free = capacity - queue_api.pool_in_use(cur, pool)
         cur.execute(f"SELECT lane, count(*) AS n FROM queue_messages WHERE pool = %s AND {queue_api.LIVE} GROUP BY lane;",
                     (pool,))
         running = {r["lane"]: r["n"] for r in cur.fetchall()}
-        caps = {SHORT: capacity, LONG: max(1, math.floor(capacity * LONG_SHARE)), **LANE_CAPS}
+        caps = {SHORT: capacity, LONG: max(1, math.floor(capacity * LONG_SHARE)), **lane_caps}
         lane_free = {lane: caps.get(lane, capacity) - running.get(lane, 0) for lane in lanes}
         for c in candidates:
-            if len(chosen) >= min(n, free):
+            if len(chosen) >= n:
                 break
-            if lane_free.get(c["lane"], 0) <= 0:
+            if (c["backend_ref"] or {}).get("edge"):
+                # Its task is the edges' (granted again after its credit lapsed): it
+                # goes back to them, room or not, for its server to find the task.
+                if pool == edge_files.EDGES:
+                    chosen.append((c["id"], pool))
                 continue
+            if free <= 0 or lane_free.get(c["lane"], 0) <= 0:
+                continue
+            free -= 1
             lane_free[c["lane"]] -= 1
             chosen.append((c["id"], pool))
     else:
@@ -220,7 +232,7 @@ def _grant(cur, lanes, pool, n, holder):
               pool           = %(pool)s,
               granted_at     = coalesce(granted_at, now())
             WHERE id = %(id)s AND {queue_api.LEASABLE}
-            RETURNING receipt_handle AS handle, job_id, owner, lane, spec, backend_ref, receive_count;
+            RETURNING receipt_handle AS handle, job_id, owner, lane, spec, backend_ref, receive_count, pool;
             """,
             queue_api._params(lease=CREDIT_LEASE, holder=holder, pool=job_pool, id=job_row_id),
         )
@@ -238,8 +250,11 @@ def _grant(cur, lanes, pool, n, holder):
 def _try_wait(n, byok, holder):
     with db.pool().connection() as conn, conn.cursor() as cur:
         granted = []
-        queue_api.lock_pool(cur, RUNPOD)
-        granted += _grant(cur, (SHORT, LONG), RUNPOD, n, holder)
+        queue_api.lock_pool(cur, edge_files.EDGES)
+        granted += _grant(cur, (SHORT, LONG), edge_files.EDGES, n, holder)
+        if len(granted) < n:
+            queue_api.lock_pool(cur, RUNPOD)
+            granted += _grant(cur, (SHORT, LONG), RUNPOD, n - len(granted), holder)
         if byok and len(granted) < n:
             queue_api.lock_pool(cur, BYOK)
             granted += _grant(cur, (BYOK,), None, n - len(granted), holder)
@@ -253,6 +268,7 @@ def _try_wait(n, byok, holder):
             "spec": g["spec"] or {},
             "backend_ref": g["backend_ref"],
             "attempt": g["receive_count"],
+            "pool": g["pool"],
         }
         for g in granted
     ]
@@ -308,13 +324,13 @@ def _with_eta(cur, jobs):
             j["eta_seconds"] = j["duration"] / speed
     if not waiting:
         return jobs
-    capacity = max(1, _capacity(cur))
+    capacity = max(1, _capacity(cur) + edge_files.capacity(cur))
     # What runs now, and how much of it is left.
     cur.execute(
         f"SELECT q.progress, c.duration, extract(epoch FROM now() - q.granted_at)::float8 AS elapsed "
         f"FROM queue_messages q JOIN credit_jobs c USING (job_id) "
-        f"WHERE q.pool = %s AND {queue_api.LIVE};",
-        (RUNPOD,),
+        f"WHERE q.pool = ANY(%s) AND {queue_api.LIVE};",
+        ([RUNPOD, edge_files.EDGES],),
     )
     busy = 0.0
     for r in cur.fetchall():
@@ -412,8 +428,8 @@ async def register(request: Request, holder: str = Depends(require_holder)):
 @credits_api.post("/wait")
 async def wait(request: Request, holder: str = Depends(require_holder)):
     """Long-poll for credits: {max, wait, byok}. Each grant is a job the caller may
-    start now, with its handle, spec, and backend_ref if a previous holder had
-    submitted it already."""
+    start now, with its handle, spec, pool ("edges": run it as an edge task,
+    edge_files.py), and backend_ref if a previous holder had submitted it already."""
     payload = await queue_api._json_body(request)
     n = max(1, min(int(payload.get("max", 1)), queue_api.MAX_BATCH))
     secs = max(0, min(int(payload.get("wait", 0)), queue_api.MAX_WAIT_SECONDS))
@@ -475,6 +491,7 @@ def _done(handle, status, error, duration):
             return cur.fetchone() is not None
         _finish(cur, row["job_id"], status, error, duration, handle)
         cur.execute("DELETE FROM queue_messages WHERE id = %s;", (row["id"],))
+        edge_files.forget(cur, row["job_id"])
         queue_api.notify(cur)
         conn.commit()
     return True
@@ -588,6 +605,8 @@ def _status():
         cur.execute("SELECT name, capacity FROM credit_pools ORDER BY name;")
         pools = {r["name"]: {"capacity": r["capacity"], "in_use": queue_api.pool_in_use(cur, r["name"])}
                  for r in cur.fetchall()}
+        pools[edge_files.EDGES] = {"capacity": edge_files.capacity(cur),
+                                   "in_use": queue_api.pool_in_use(cur, edge_files.EDGES)}
         cur.execute(
             f"SELECT lane, count(*) FILTER (WHERE {queue_api.LIVE}) AS running, "
             f"count(*) FILTER (WHERE {queue_api.LEASABLE}) AS waiting "

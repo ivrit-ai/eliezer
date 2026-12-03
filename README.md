@@ -21,6 +21,22 @@ python whatsapp_bot.py            # or transcribe on RunPod (needs RUNPOD_* in .
 `--num-workers N` sets concurrent transcriptions (default 1 with `--local`, else 10).
 `--overflow-handler N` makes the edge take work only while more than N jobs are waiting.
 
+### The ivrit.ai app's files on the edges
+
+```bash
+pip install -r requirements-files.txt   # stable-ts and speakers (pyannote), on top of the above
+python whatsapp_bot.py --local --files
+```
+
+With `--files`, a `--local` edge also transcribes the app's files (app.ivrit.ai), but
+only when it has nothing in hand and no voice message is waiting. It runs each file to
+completion, as RunPod would for the app (stable-whisper, with speakers), and takes no
+voice message meanwhile. The hub counts the edges taking files and always leaves
+`EDGE_FILE_RESERVE` of them (default 1) to voice messages alone; past those, files go
+to RunPod as before. The edge fetches each file from the app's server by a signed link,
+so it needs to reach app.ivrit.ai; the first file loads the model it runs on (about
+2 GB more of GPU memory beside the voice model). See `status_site/edge_files.py`.
+
 ## The status page FAQ
 
 The "שאלות נפוצות" section at the bottom of the status page comes from

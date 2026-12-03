@@ -5,6 +5,11 @@ site, reports its duration for admission, transcribes it (locally with faster-wh
 or on RunPod) and hands the transcript back. The site does everything user-facing -
 platform APIs, replies, limits, statistics - so the edge needs only the queue's URL and
 token, plus RunPod credentials when not running --local.
+
+With --files, a --local edge also transcribes the ivrit.ai app's files whenever it has
+nothing else to do: idle, with no voice message waiting, the site hands it a file's
+task. It runs the file to completion as RunPod would for the app (stable-whisper, with
+speakers), taking no voice messages meanwhile, and hands back the segments.
 """
 
 import os
@@ -21,6 +26,7 @@ import queue
 import socket
 import time
 import argparse
+import dataclasses
 from queue_client import StaleJob, make_queue_client
 
 # Load environment variables
@@ -85,10 +91,14 @@ SUBPROCESS_TIMEOUT = 30
 MONITOR_INTERVAL = 60  # seconds between thread status reports
 STALLED_THRESHOLD = 120  # seconds before a thread is flagged as possibly stuck
 IDLE_PROBE_INTERVAL = 10  # seconds the dispatcher waits when there is nothing to pull
+TASK_REPORT_INTERVAL = 20  # seconds between reports on a running file task (its lease is longer)
 
 
 class WhatsAppBot:
-    def __init__(self, num_workers, local=False, overflow_handler=None, debug=False, overflow_min_wait=0):
+    def __init__(self, num_workers, local=False, overflow_handler=None, debug=False, overflow_min_wait=0,
+                 files=False):
+        if files and not local:
+            raise ValueError("--files needs --local: files run on this machine's GPU")
         self.queue = make_queue_client()
 
         # Initialize transcription model
@@ -127,6 +137,14 @@ class WhatsAppBot:
         # visibility timeout starts at lease time, so a deeper local backlog risks it
         # expiring here and being handed to another edge as well.
         self.job_queue = queue.Queue(maxsize=self.num_worker_threads)
+
+        # The app's files (--files): voice messages leased and not yet finished, so a
+        # file's task is asked for only with none in hand; the task running, if any; and
+        # the model files run on, loaded with the first.
+        self.files = files
+        self.voice_in_hand = 0
+        self.file_task = None
+        self.file_model = None
 
         # Logger
         self.logger = logging.getLogger('whatsapp_bot')
@@ -262,6 +280,59 @@ class WhatsAppBot:
                 if os.path.exists(path):
                     os.unlink(path)
 
+    def run_file_task(self, task):
+        """Transcribe one of the app's files as RunPod would for it, reporting progress
+        (which keeps the task's lease), and hand back its segments or the error."""
+        handle, spec = task['handle'], task['spec']
+        label = task['job_id'][:8]
+        self._set_activity(f"file {label}")
+        progress = {}
+        outcome = {}
+
+        def on_progress(event):
+            progress['percent'] = int((event.get('step_fraction') or 0) * 100)
+            progress['stage'] = event.get('description') or event.get('phase')
+
+        def transcribe():
+            try:
+                if self.file_model is None or self.file_model.model != spec['model']:
+                    self.file_model = None
+                    self.file_model = ivrit.load_model(engine=spec.get('engine', 'stable-whisper'), model=spec['model'])
+                with self.transcription_semaphore:
+                    result = self.file_model.transcribe(
+                        url=spec['url'], language=spec.get('language'), diarize=bool(spec.get('diarize')),
+                        on_progress=on_progress)
+                outcome['segments'] = [dataclasses.asdict(s) for s in result['segments']]
+            except Exception as e:
+                outcome['error'] = str(e)
+
+        started = time.time()
+        self.logger.info(f"File task {label}: starting ({spec.get('model')}, diarize={spec.get('diarize')})")
+        worker = threading.Thread(target=transcribe, name="FileTranscribe", daemon=True)
+        worker.start()
+        while worker.is_alive():
+            worker.join(TASK_REPORT_INTERVAL)
+            if worker.is_alive():
+                try:
+                    self.queue.task_progress(handle, progress.get('percent'), progress.get('stage'))
+                except StaleJob:
+                    # Lapsed and taken by another edge, or replaced: this one still
+                    # finishes, but its result will not be taken.
+                    self.logger.warning(f"File task {label}: lease lost")
+                except Exception as e:
+                    self.logger.warning(f"File task {label}: progress report failed: {e}")
+        seconds = time.time() - started
+        try:
+            self.queue.task_done(handle, segments=outcome.get('segments'), error=outcome.get('error'))
+            if 'error' in outcome:
+                self.logger.error(f"File task {label} failed after {seconds:.0f}s: {outcome['error']}")
+            else:
+                self.logger.info(f"File task {label}: {len(outcome['segments'])} segments in {seconds:.0f}s")
+        except StaleJob:
+            self.logger.warning(f"File task {label}: finished, but no longer ours")
+        except Exception as e:
+            self.logger.error(f"File task {label}: handing back failed: {e}")
+
     def _set_activity(self, activity):
         """Update current thread's activity for monitoring."""
         thread_name = threading.current_thread().name
@@ -311,18 +382,33 @@ class WhatsAppBot:
                     self.stop_event.wait(IDLE_PROBE_INTERVAL)
                     continue
 
+                if self.file_task is not None and self.file_task.is_alive():
+                    # A file runs to completion before this edge takes anything else.
+                    self.stop_event.wait(1)
+                    continue
+
                 self._set_activity("polling queue")
                 # Pull up to one job per worker thread this cycle. In overflow mode the
                 # server leases only what sits above the threshold, in the same call.
                 target = min(free, self.num_worker_threads)
-                jobs = self.queue.lease(
+                files = None
+                if self.files:
+                    with self.counter_lock:
+                        files = "busy" if self.voice_in_hand else "idle"
+                jobs, task = self.queue.lease(
                     target, 20, min_depth=self.overflow_handler or 0, pool=self.pool,
-                    min_wait=self.overflow_min_wait if self.overflow_handler else 0)
+                    min_wait=self.overflow_min_wait if self.overflow_handler else 0, files=files)
                 self.logger.debug(
                     f"Leased {len(jobs)} job(s), target {target}, "
                     f"overflow threshold {self.overflow_handler}")
                 for job in jobs:
+                    with self.counter_lock:
+                        self.voice_in_hand += 1
                     self.job_queue.put(job)  # guaranteed room -> won't block
+                if task:
+                    self.file_task = threading.Thread(
+                        target=self.run_file_task, args=(task,), name="File", daemon=True)
+                    self.file_task.start()
 
             except Exception as e:
                 self.logger.error(f"Error in dispatcher thread: {str(e)}")
@@ -357,6 +443,8 @@ class WhatsAppBot:
                     except Exception as release_error:
                         self.logger.debug(f"Could not release job: {release_error}")
                 finally:
+                    with self.counter_lock:
+                        self.voice_in_hand -= 1
                     self.job_queue.task_done()
 
             except Exception as e:
@@ -424,6 +512,7 @@ if __name__ == "__main__":
     parser.add_argument('--local', action='store_true', help='Transcribe locally with faster-whisper instead of RunPod')
     parser.add_argument('--overflow-handler', type=int, default=None, metavar='N', help='Only handle jobs when the queue depth exceeds N')
     parser.add_argument('--overflow-min-wait', type=int, default=0, metavar='S', help='In overflow mode, also handle jobs that have waited longer than S seconds')
+    parser.add_argument('--files', action='store_true', help="With --local: also transcribe the ivrit.ai app's files when idle and no voice message waits")
     parser.add_argument('--debug', action='store_true', help='Enable debug logging (verbose output to console and file)')
     args = parser.parse_args()
 
@@ -444,6 +533,7 @@ if __name__ == "__main__":
         local=args.local,
         overflow_handler=args.overflow_handler,
         overflow_min_wait=args.overflow_min_wait,
-        debug=args.debug
+        debug=args.debug,
+        files=args.files,
     )
     bot.run()

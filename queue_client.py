@@ -51,18 +51,20 @@ class QueueClient:
                     raise
                 time.sleep(0.5 * (attempt + 1))
 
-    def lease(self, max_jobs, wait_seconds, min_depth=0, pool=None, min_wait=0):
-        """Up to max_jobs jobs, long-polling up to wait_seconds. Doubles as this edge's
-        heartbeat, so it carries the uptime. An edge transcribing on RunPod names its
-        pool, so the site never hands it more than the endpoint has room for (the app's
-        files share it)."""
-        return self._post(
+    def lease(self, max_jobs, wait_seconds, min_depth=0, pool=None, min_wait=0, files=None):
+        """(jobs, task): up to max_jobs jobs, long-polling up to wait_seconds; or, for an
+        edge taking the app's files with nothing in hand (files="idle"), one file's task
+        when no voice message waits. Doubles as this edge's heartbeat, so it carries the
+        uptime. An edge transcribing on RunPod names its pool, so the site never hands it
+        more than the endpoint has room for (the app's files share it)."""
+        body = self._post(
             "/queue/lease",
             {"max": max_jobs, "wait": wait_seconds, "min_depth": min_depth, "pool": pool,
-             "min_wait": min_wait, "uptime_seconds": time.time() - self.started},
+             "min_wait": min_wait, "files": files, "uptime_seconds": time.time() - self.started},
             timeout=(5, wait_seconds + 15),
             retries=1,
-        )["jobs"]
+        )
+        return body["jobs"], body.get("task")
 
     def fetch_media(self, handle, path):
         """Download the job's media to path."""
@@ -91,6 +93,19 @@ class QueueClient:
             "handle": handle, "text": text, "error": error,
             "transcription_seconds": transcription_seconds, "duration": duration,
         })
+
+
+    def task_progress(self, handle, percent, stage):
+        """Keep a file task's lease while it runs (and this edge's heartbeat)."""
+        self._post("/queue/task/progress", {
+            "handle": handle, "percent": percent, "stage": stage,
+            "uptime_seconds": time.time() - self.started,
+        })
+
+    def task_done(self, handle, segments=None, error=None):
+        """Hand back a file task's segments (or why there are none)."""
+        self._post("/queue/task/done", {"handle": handle, "segments": segments, "error": error},
+                   timeout=MEDIA_TIMEOUT)
 
 
 def make_queue_client():
