@@ -113,10 +113,7 @@ def _lock(cur, user_key, kind, cap, rate):
         "WHERE user_key = %s AND kind = %s FOR UPDATE;",
         (user_key, kind),
     )
-    row = cur.fetchone()
-    # The configured rate applies to everyone; a cap set for one user stays theirs.
-    return Bucket(user_key, kind, row["level"], row["cap"] if row["custom_cap"] else cap, rate, row["updated_at"],
-                  row["custom_cap"])
+    return _from_row(user_key, kind, cur.fetchone(), cap, rate)
 
 
 def _peek(cur, user_key, kind, cap, rate):
@@ -127,8 +124,13 @@ def _peek(cur, user_key, kind, cap, rate):
     row = cur.fetchone()
     if row is None:
         return Bucket(user_key, kind, cap, cap, rate, time.time())
-    return Bucket(user_key, kind, row["level"], row["cap"] if row["custom_cap"] else cap, rate, row["updated_at"],
-                  row["custom_cap"])
+    return _from_row(user_key, kind, row, cap, rate)
+
+
+def _from_row(user_key, kind, row, cap, rate):
+    # The configured rate applies to everyone; a cap set for one user stays theirs.
+    custom = row["custom_cap"]
+    return Bucket(user_key, kind, row["level"], row["cap"] if custom else cap, rate, row["updated_at"], custom)
 
 
 def _save(cur, bucket):
@@ -183,10 +185,10 @@ def set_cap(cur, user, cap_seconds):
     cap = WEEKLY[0] if cap_seconds is None else cap_seconds
     bucket.level = min(cap, bucket.level + max(0.0, cap - bucket.cap))
     bucket.cap, bucket.custom = cap, cap_seconds is not None
-    _save(cur, bucket)
     cur.execute(
-        "UPDATE quota_buckets SET custom_cap = %s WHERE user_key = %s AND kind = 'secs_week';",
-        (bucket.custom, user),
+        "UPDATE quota_buckets SET level = %s, cap = %s, custom_cap = %s, updated_at = %s "
+        "WHERE user_key = %s AND kind = %s;",
+        (bucket.level, bucket.cap, bucket.custom, bucket.updated_at, user, bucket.kind),
     )
     return bucket
 

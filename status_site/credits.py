@@ -83,6 +83,7 @@ KEEP_SECONDS = 7 * 24 * 3600
 JOB_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 OWNER = re.compile(r"^[A-Za-z0-9_:.@+-]{1,200}$")
 APP = re.compile(r"^[a-z0-9-]{1,40}$")
+MAX_CAP_SECONDS = 10_000 * 3600
 
 
 def _app(payload) -> str:
@@ -611,8 +612,12 @@ async def jobs(owner: str = "", ids: str = "", holder: str = Depends(require_hol
 
 
 def _quota_view(bucket):
-    return {"remaining_seconds": bucket.level, "cap_seconds": bucket.cap, "refill_per_second": bucket.rate,
-            "custom": bucket.custom}
+    return {
+        "remaining_seconds": bucket.level,
+        "cap_seconds": bucket.cap,
+        "refill_per_second": bucket.rate,
+        "custom": bucket.custom,
+    }
 
 
 def _quota(owner):
@@ -629,13 +634,8 @@ def _set_cap(payload):
     owner, cap = payload.get("owner"), payload.get("cap_seconds")
     if not (isinstance(owner, str) and OWNER.match(owner)):
         raise HTTPException(status_code=400, detail="bad owner")
-    if cap is not None:
-        try:
-            cap = float(cap)
-        except (TypeError, ValueError):
-            raise HTTPException(status_code=400, detail="bad cap_seconds")
-        if not (0 < cap <= 10_000 * 3600):
-            raise HTTPException(status_code=400, detail="bad cap_seconds")
+    if cap is not None and not (isinstance(cap, (int, float)) and 0 < cap <= MAX_CAP_SECONDS):
+        raise HTTPException(status_code=400, detail="bad cap_seconds")
     with db.pool().connection() as conn, conn.cursor() as cur:
         bucket = limits.set_cap(cur, owner, cap)
         conn.commit()
