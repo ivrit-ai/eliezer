@@ -254,6 +254,16 @@ def main():
             time.sleep(0.5)
         check("a task no edge takes fails as unclaimed", t.get("error") == "unclaimed", t)
         http("POST", "/credits/done", {"handle": got["f-4"]["handle"], "status": "failed"})
+
+        # --- one RunPod already has (its credit lapsed mid-run) stays with RunPod
+        register("f-5", "g:5")
+        conn.execute("UPDATE queue_messages SET backend_ref = %s WHERE job_id = 'f-5'",
+                     (json.dumps({"job": "rp-1", "endpoint": "ep"}),))
+        lease("gpu-1")
+        got = wait()
+        check("a file RunPod already runs goes back to RunPod, though the edges have room",
+              got.get("f-5", {}).get("pool") == "runpod", got)
+        http("POST", "/credits/done", {"handle": got["f-5"]["handle"], "status": "done"})
         conn.execute("DELETE FROM queue_messages")
 
         # ===== the real edge (model stubbed)

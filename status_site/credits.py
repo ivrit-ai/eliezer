@@ -205,11 +205,16 @@ def _grant(cur, lanes, pool, n, holder):
         for c in candidates:
             if len(chosen) >= n:
                 break
-            if (c["backend_ref"] or {}).get("edge"):
+            backend = c["backend_ref"] or {}
+            if backend.get("edge"):
                 # Its task is the edges' (granted again after its credit lapsed): it
                 # goes back to them, room or not, for its server to find the task.
                 if pool == edge_files.EDGES:
                     chosen.append((c["id"], pool))
+                continue
+            if backend and pool == edge_files.EDGES:
+                # RunPod has it already (submitted before its credit lapsed): it stays
+                # there, for its server to reattach to that run.
                 continue
             if free <= 0 or lane_free.get(c["lane"], 0) <= 0:
                 continue
