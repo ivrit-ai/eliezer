@@ -20,11 +20,8 @@ is a pool of its own, "byok:<owner>", sized by the job.
 
 Quota: a job charged to the shared endpoint is charged at registration, against the
 owner's weekly bucket (limits.py), and refunded once if it ends with no transcript.
-
-Background jobs (the app's files shared with ivrit.ai, for volunteers to correct) wait
-in a lane of their own: granted only from the edges, and only after every short and
-long file, so they use the edges' idle time - never RunPod, never ahead of anyone's
-own file - and wait up to FILE_BACKGROUND_MAX_AGE (a week) for it. They are not charged.
+An admin may give one owner a cap of their own (POST /quota, limits.set_cap); the
+refill rate stays everyone's.
 
 More than one app server may share the hub (staging beside production): a server that
 names its app ("app" when registering and waiting) is granted only that app's jobs,
@@ -53,8 +50,8 @@ log = logging.getLogger(__name__)
 # The app's server - the only holder of credits - authenticates with this.
 APP_SERVER_TOKEN = os.environ.get("APP_SERVER_TOKEN", "")
 
-SHORT, LONG, BYOK, BACKGROUND = "file_short", "file_long", "byok", "file_background"
-LANES = (SHORT, LONG, BYOK, BACKGROUND)
+SHORT, LONG, BYOK = "file_short", "file_long", "byok"
+LANES = (SHORT, LONG, BYOK)
 RUNPOD = "runpod"
 
 # Files up to this long go in the short lane (transcribe.ivrit.ai's threshold).
@@ -67,10 +64,8 @@ LANE_CAPS = {
     lane.strip(): int(cap)
     for lane, _, cap in (item.partition("=") for item in os.environ.get("FILE_LANE_CAPS", "").split(",") if "=" in item)
 }
-# How long a file may wait for a slot before it is given up on; a background one waits
-# for idle edges, so longer.
+# How long a file may wait for a slot before it is given up on.
 FILE_MAX_AGE = int(os.environ.get("FILE_MAX_AGE_SECONDS", str(24 * 3600)))
-FILE_BACKGROUND_MAX_AGE = int(os.environ.get("FILE_BACKGROUND_MAX_AGE_SECONDS", str(7 * 24 * 3600)))
 # A credit lapses this long after its last heartbeat.
 CREDIT_LEASE = int(os.environ.get("CREDIT_LEASE_SECONDS", "300"))
 # A job running longer than this is told to stop (RunPod's own limit is lower).
@@ -187,9 +182,8 @@ def _capacity(cur):
 
 
 def _grant(cur, lanes, pool, n, holder, app):
-    """Grant up to n credits for jobs in these lanes (in this order: a lane's jobs only
-    once the lanes before it have none waiting), from this pool (or each owner's own
-    pool, for byok), of this app server's jobs. The caller holds the pool's lock."""
+    """Grant up to n credits for jobs in these lanes, from this pool (or each owner's
+    own pool, for byok), of this app server's jobs. The caller holds the pool's lock."""
     params = queue_api._params(lanes=list(lanes), app=app)
     cur.execute(
         f"""
@@ -277,9 +271,6 @@ def _try_wait(n, byok, holder, app):
         if len(granted) < n:
             queue_api.lock_pool(cur, RUNPOD)
             granted += _grant(cur, (SHORT, LONG), RUNPOD, n - len(granted), holder, app)
-        # The edges' idle time, once no one's own file is left waiting for any pool.
-        if len(granted) < n and not _waiting(cur, (SHORT, LONG), app):
-            granted += _grant(cur, (BACKGROUND,), edge_files.EDGES, n - len(granted), holder, app)
         if byok and len(granted) < n:
             queue_api.lock_pool(cur, BYOK)
             granted += _grant(cur, (BYOK,), None, n - len(granted), holder, app)
@@ -297,16 +288,6 @@ def _try_wait(n, byok, holder, app):
         }
         for g in granted
     ]
-
-
-def _waiting(cur, lanes, app):
-    """Whether any job of these lanes (of this app server) waits for a credit."""
-    cur.execute(
-        f"SELECT 1 FROM queue_messages q WHERE {queue_api.LEASABLE} AND q.lane = ANY(%(lanes)s) "
-        f"AND NOT q.cancel_requested AND coalesce(q.spec->>'app', '') = %(app)s LIMIT 1;",
-        queue_api._params(lanes=list(lanes), app=app),
-    )
-    return cur.fetchone() is not None
 
 
 # --- the app server's API
@@ -409,10 +390,9 @@ def _register(payload):
     if not (0 < duration < 100 * 3600):
         raise HTTPException(status_code=400, detail="bad duration")
     byok = bool(payload.get("byok"))
-    background = bool(payload.get("background")) and not byok
-    lane = BYOK if byok else BACKGROUND if background else (SHORT if duration <= SHORT_SECONDS else LONG)
+    lane = BYOK if byok else (SHORT if duration <= SHORT_SECONDS else LONG)
     max_running = max(1, min(int(payload.get("max_running") or 1), 50))
-    charge = bool(payload.get("charge", True)) and not byok and not background
+    charge = bool(payload.get("charge", True)) and not byok
     app = _app(payload)
     spec = payload.get("spec") if isinstance(payload.get("spec"), dict) else {}
     spec = {**spec, "max_running": max_running}
@@ -447,8 +427,7 @@ def _register(payload):
             (job_id, owner, lane, duration, charge, json.dumps(spec)),
         )
         queue_api.enqueue(cur, "files", json.dumps({"job_id": job_id}), time.time(), job_id,
-                          lane=lane, owner=owner, spec=spec,
-                          max_age=FILE_BACKGROUND_MAX_AGE if background else FILE_MAX_AGE)
+                          lane=lane, owner=owner, spec=spec, max_age=FILE_MAX_AGE)
         conn.commit()
         cur.execute(f"SELECT {VIEW} FROM credit_jobs WHERE job_id = %s;", (job_id,))
         return _with_eta(cur, [_view(cur.fetchone())])[0], True
@@ -457,8 +436,7 @@ def _register(payload):
 @credits_api.post("/jobs")
 async def register(request: Request, holder: str = Depends(require_holder)):
     """A file ready to transcribe: {job_id, owner, duration, byok?, max_running?,
-    charge?, background?, app?, spec?}. Answers 201 with the job (position, eta_seconds;
-    none for a background job, which waits for idle edges); 200 if this
+    charge?, app?, spec?}. Answers 201 with the job (position, eta_seconds); 200 if this
     job_id was already registered; 402 {error: quota, remaining_seconds,
     wait_seconds} when the owner's weekly quota lacks the time; 429 when too many wait."""
     payload = await queue_api._json_body(request)
@@ -632,15 +610,45 @@ async def jobs(owner: str = "", ids: str = "", holder: str = Depends(require_hol
     return {"jobs": await run_in_threadpool(_jobs, owner, id_list)}
 
 
+def _quota_view(bucket):
+    return {"remaining_seconds": bucket.level, "cap_seconds": bucket.cap, "refill_per_second": bucket.rate,
+            "custom": bucket.custom}
+
+
 def _quota(owner):
     with db.pool().connection() as conn, conn.cursor() as cur:
-        bucket = limits.file_quota(cur, owner)
-    return {"remaining_seconds": bucket.level, "cap_seconds": bucket.cap, "refill_per_second": bucket.rate}
+        return _quota_view(limits.file_quota(cur, owner))
 
 
 @credits_api.get("/quota")
 async def quota(owner: str, holder: str = Depends(require_holder)):
     return await run_in_threadpool(_quota, owner)
+
+
+def _set_cap(payload):
+    owner, cap = payload.get("owner"), payload.get("cap_seconds")
+    if not (isinstance(owner, str) and OWNER.match(owner)):
+        raise HTTPException(status_code=400, detail="bad owner")
+    if cap is not None:
+        try:
+            cap = float(cap)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="bad cap_seconds")
+        if not (0 < cap <= 10_000 * 3600):
+            raise HTTPException(status_code=400, detail="bad cap_seconds")
+    with db.pool().connection() as conn, conn.cursor() as cur:
+        bucket = limits.set_cap(cur, owner, cap)
+        conn.commit()
+    return _quota_view(bucket)
+
+
+@credits_api.post("/quota")
+async def set_quota(request: Request, holder: str = Depends(require_holder)):
+    """An owner's weekly cap, set by an admin of the app: {owner, cap_seconds} in place
+    of everyone's (raising it gives them the difference at once), or cap_seconds null
+    for everyone's again. Answers the bucket as GET /quota does."""
+    payload = await queue_api._json_body(request)
+    return await run_in_threadpool(_set_cap, payload)
 
 
 def _status():
