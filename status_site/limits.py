@@ -87,8 +87,8 @@ def init_db(cur):
 
 
 class Bucket:
-    def __init__(self, user_key, kind, level, cap, rate, updated_at):
-        self.user_key, self.kind, self.cap, self.rate = user_key, kind, cap, rate
+    def __init__(self, user_key, kind, level, cap, rate, updated_at, custom=False):
+        self.user_key, self.kind, self.cap, self.rate, self.custom = user_key, kind, cap, rate, custom
         now = time.time()
         self.level = min(cap, level + rate * max(0.0, now - updated_at))
         self.updated_at = now
@@ -115,7 +115,8 @@ def _lock(cur, user_key, kind, cap, rate):
     )
     row = cur.fetchone()
     # The configured rate applies to everyone; a cap set for one user stays theirs.
-    return Bucket(user_key, kind, row["level"], row["cap"] if row["custom_cap"] else cap, rate, row["updated_at"])
+    return Bucket(user_key, kind, row["level"], row["cap"] if row["custom_cap"] else cap, rate, row["updated_at"],
+                  row["custom_cap"])
 
 
 def _peek(cur, user_key, kind, cap, rate):
@@ -126,7 +127,8 @@ def _peek(cur, user_key, kind, cap, rate):
     row = cur.fetchone()
     if row is None:
         return Bucket(user_key, kind, cap, cap, rate, time.time())
-    return Bucket(user_key, kind, row["level"], row["cap"] if row["custom_cap"] else cap, rate, row["updated_at"])
+    return Bucket(user_key, kind, row["level"], row["cap"] if row["custom_cap"] else cap, rate, row["updated_at"],
+                  row["custom_cap"])
 
 
 def _save(cur, bucket):
@@ -172,6 +174,21 @@ def admit(cur, user, duration_seconds):
 def file_quota(cur, user):
     """The user's weekly bucket as it stands (read only)."""
     return _peek(cur, user, "secs_week", *WEEKLY)
+
+
+def set_cap(cur, user, cap_seconds):
+    """The user's weekly cap, in place of everyone's (None: everyone's again). Raising
+    it gives them the difference at once; lowering it takes away what is above it."""
+    bucket = _lock(cur, user, "secs_week", *WEEKLY)
+    cap = WEEKLY[0] if cap_seconds is None else cap_seconds
+    bucket.level = min(cap, bucket.level + max(0.0, cap - bucket.cap))
+    bucket.cap, bucket.custom = cap, cap_seconds is not None
+    _save(cur, bucket)
+    cur.execute(
+        "UPDATE quota_buckets SET custom_cap = %s WHERE user_key = %s AND kind = 'secs_week';",
+        (bucket.custom, user),
+    )
+    return bucket
 
 
 def charge_file(cur, job_id, user, seconds):

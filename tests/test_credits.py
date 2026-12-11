@@ -1,7 +1,7 @@
 """Credits: the hub scheduling the ivrit.ai app's file transcriptions - lanes, the
 shared RunPod pool (with an overflow edge drawing on it too), per-owner caps, the
 long-file share, heartbeats, lapses that reattach, cancel, byok pools, the weekly
-quota with its refunds, and the sweeper. Against a throwaway Postgres; see
+quota with its refunds and an owner's own cap, and the sweeper. Against a throwaway Postgres; see
 tests/README.md."""
 
 import json
@@ -153,6 +153,28 @@ def main():
         st, body = register("byok-free", "g:q", 5000, byok=True)
         check("a job on the user's own endpoint is not charged", st == 201 and body["lane"] == "byok", (st, body))
         http("POST", "/credits/cancel", {"job_id": "byok-free", "owner": "g:q"})
+
+        # --- one owner's cap, set by an admin of the app (the refill stays everyone's)
+        st, body = http("POST", "/credits/quota", {"owner": "g:cap", "cap_seconds": 7200})
+        check("raising a cap gives the difference at once",
+              st == 200 and body["custom"] and body["cap_seconds"] == 7200 and body["remaining_seconds"] > 7190,
+              (st, body))
+        st, body = register("own-cap-1", "g:cap", 6000)
+        check("...so a file longer than everyone's cap fits", st == 201, (st, body))
+        st, body = http("GET", "/credits/quota?owner=g:cap")
+        check("...and the cap stays theirs", body["custom"] and body["cap_seconds"] == 7200, body)
+        st, body = http("POST", "/credits/quota", {"owner": "g:cap", "cap_seconds": 1000})
+        check("lowering it takes away what is above it",
+              body["cap_seconds"] == 1000 and body["remaining_seconds"] <= 1000, body)
+        st, body = http("POST", "/credits/quota", {"owner": "g:cap", "cap_seconds": None})
+        check("null is everyone's cap again", not body["custom"] and body["cap_seconds"] == 3600, body)
+        st, _ = http("POST", "/credits/quota", {"owner": "g:cap", "cap_seconds": -5})
+        check("a cap of another form -> 400", st == 400, st)
+        st, _ = http("POST", "/credits/quota", {"owner": "bad owner!", "cap_seconds": 10})
+        check("an owner of another form -> 400", st == 400, st)
+        st, _ = http("POST", "/credits/quota", {"owner": "g:cap", "cap_seconds": 10}, token=None)
+        check("setting a cap needs the app server's token -> 401", st == 401, st)
+        http("POST", "/credits/cancel", {"job_id": "own-cap-1", "owner": "g:cap"})
 
         # --- lanes, pool capacity (3), per-owner caps, the long share (1 of 3)
         for job_id, owner, secs in [("a-1", "g:a", 60), ("a-2", "g:a", 60), ("b-1", "g:b", 3000),

@@ -20,6 +20,8 @@ is a pool of its own, "byok:<owner>", sized by the job.
 
 Quota: a job charged to the shared endpoint is charged at registration, against the
 owner's weekly bucket (limits.py), and refunded once if it ends with no transcript.
+An admin may give one owner a cap of their own (POST /quota, limits.set_cap); the
+refill rate stays everyone's.
 """
 
 import hmac
@@ -594,15 +596,45 @@ async def jobs(owner: str = "", ids: str = "", holder: str = Depends(require_hol
     return {"jobs": await run_in_threadpool(_jobs, owner, id_list)}
 
 
+def _quota_view(bucket):
+    return {"remaining_seconds": bucket.level, "cap_seconds": bucket.cap, "refill_per_second": bucket.rate,
+            "custom": bucket.custom}
+
+
 def _quota(owner):
     with db.pool().connection() as conn, conn.cursor() as cur:
-        bucket = limits.file_quota(cur, owner)
-    return {"remaining_seconds": bucket.level, "cap_seconds": bucket.cap, "refill_per_second": bucket.rate}
+        return _quota_view(limits.file_quota(cur, owner))
 
 
 @credits_api.get("/quota")
 async def quota(owner: str, holder: str = Depends(require_holder)):
     return await run_in_threadpool(_quota, owner)
+
+
+def _set_cap(payload):
+    owner, cap = payload.get("owner"), payload.get("cap_seconds")
+    if not (isinstance(owner, str) and OWNER.match(owner)):
+        raise HTTPException(status_code=400, detail="bad owner")
+    if cap is not None:
+        try:
+            cap = float(cap)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="bad cap_seconds")
+        if not (0 < cap <= 10_000 * 3600):
+            raise HTTPException(status_code=400, detail="bad cap_seconds")
+    with db.pool().connection() as conn, conn.cursor() as cur:
+        bucket = limits.set_cap(cur, owner, cap)
+        conn.commit()
+    return _quota_view(bucket)
+
+
+@credits_api.post("/quota")
+async def set_quota(request: Request, holder: str = Depends(require_holder)):
+    """An owner's weekly cap, set by an admin of the app: {owner, cap_seconds} in place
+    of everyone's (raising it gives them the difference at once), or cap_seconds null
+    for everyone's again. Answers the bucket as GET /quota does."""
+    payload = await queue_api._json_body(request)
+    return await run_in_threadpool(_set_cap, payload)
 
 
 def _status():
