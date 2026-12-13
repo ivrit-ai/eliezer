@@ -149,6 +149,8 @@ def init_db():
         # Where each instance reports from, so an operator can find the machine behind
         # an instance_id. Exposed only on the token-protected /queue/edges.
         cur.execute("ALTER TABLE instances ADD COLUMN IF NOT EXISTS last_ip TEXT;")
+        # Whether the admins were told this instance stopped reporting (edge_alerts.py).
+        cur.execute("ALTER TABLE instances ADD COLUMN IF NOT EXISTS alerted_down BOOLEAN NOT NULL DEFAULT false;")
         # Persistent per-hour message counts for the weekly graph (events are pruned at
         # 25h, so a week of history must live in its own aggregate, surviving restarts).
         cur.execute(

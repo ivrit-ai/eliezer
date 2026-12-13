@@ -607,6 +607,24 @@ def main():
         tg(ADMIN, text="/wa_policy reply")
         wait_for(lambda: "policy: reply" in tg_to(ADMIN)[-1]["text"])
 
+        # ===== edge alerts: an edge that stops reporting, and its return, reach the admins
+        conn.execute("INSERT INTO instances (instance_id, last_seen, uptime_seconds, last_ip) VALUES "
+                     "('edge-gone', now() - interval '10 minutes', 3600, '10.0.0.9'), "
+                     "('edge-retired', now() - interval '3 days', 3600, NULL)")
+        wait_for(lambda: "edge-gone" in tg_to(ADMIN)[-1]["text"], 10)
+        alert = tg_to(ADMIN)[-1]["text"]
+        check("an edge silent past EDGE_DOWN_SECONDS is reported to the admins",
+              "Edge edge-gone (10.0.0.9) has not reported for 10 min" in alert and "1 edge live" in alert, alert)
+        check("...an edge silent for days is not", "edge-retired" not in alert, alert)
+        sent = len(tg_to(ADMIN))
+        time.sleep(3)
+        check("...and each absence is reported once", len(tg_to(ADMIN)) == sent, [m["text"] for m in tg_to(ADMIN)[sent:]])
+        conn.execute("UPDATE instances SET last_seen = now(), uptime_seconds = 120 WHERE instance_id = 'edge-gone'")
+        wait_for(lambda: "is back" in tg_to(ADMIN)[-1]["text"], 10)
+        check("an edge that reports again is reported back",
+              "Edge edge-gone is back (up 2 min)" in tg_to(ADMIN)[-1]["text"], tg_to(ADMIN)[-1]["text"])
+        conn.execute("DELETE FROM instances WHERE instance_id IN ('edge-gone', 'edge-retired')")
+
         # ===== groups: transcribe audio as a reply to it, otherwise stay silent
         G = "-100200"
         _, gv, _ = tg(G, voice="f-short", chat_type="supergroup", sender="7001")

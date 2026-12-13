@@ -39,6 +39,7 @@ from starlette.background import BackgroundTask
 import analytics
 import credits
 import db
+import edge_alerts
 import edge_files
 import identity
 import ivrit_app
@@ -368,6 +369,7 @@ def sweep():
         expired_replies = outbox.sweep_expired(cur, MAX_AGE_SECONDS)
         offers.retire_expired(cur, time.time())
         identity.sweep_tokens(cur)
+        edge_alerts.sweep(cur)
         cur.execute(
             "DELETE FROM ingest_seen "
             "WHERE seen_at < now() - make_interval(secs => %s::double precision);",

@@ -16,6 +16,7 @@ import os
 import sys
 import asyncio
 import tempfile
+import shutil
 import ivrit
 from dotenv import load_dotenv
 import subprocess
@@ -85,6 +86,21 @@ def start_health_server(port):
     server = ThreadingHTTPServer(('0.0.0.0', port), Handler)
     threading.Thread(target=server.serve_forever, name='Health', daemon=True).start()
     return server
+
+
+def use_own_temp_dir():
+    """Point every temporary file of this process at a folder of its own, emptied now.
+
+    A job's files are deleted when it ends, ivrit's download of an app file included, but
+    a bot that is killed (the kernel's OOM killer, on 2026-12-10) never gets there: each
+    such kill left a whole file in /tmp. Emptying the folder at start removes whatever the
+    last run left. One bot runs per machine, so nothing else is using it.
+    """
+    path = os.path.join(tempfile.gettempdir(), 'eliezer-bot')
+    shutil.rmtree(path, ignore_errors=True)
+    os.makedirs(path)
+    tempfile.tempdir = path
+    return path
 
 
 SUBPROCESS_TIMEOUT = 30
@@ -538,6 +554,8 @@ if __name__ == "__main__":
     if port:
         start_health_server(int(port))
         logger.info(f"Health server listening on port {port}")
+
+    logger.info(f"Temporary files go to {use_own_temp_dir()}")
 
     # Resolve worker count: explicit value wins, else 1 locally / 10 remotely.
     num_workers = args.num_workers
