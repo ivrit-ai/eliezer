@@ -325,6 +325,10 @@ def main():
             time.sleep(0.5)
         check("done, the edge takes voice messages again",
               q("SELECT leased_by FROM queue_messages WHERE lane = 'interactive'") == [("edge-t",)])
+        with edge.activity_lock:
+            watched = dict(edge.worker_activity)
+        check("...and the finished file task leaves nothing for the monitor to call stuck",
+              "File" not in watched, watched)
     finally:
         hub.terminate()
         app_server.shutdown()
