@@ -343,9 +343,16 @@ class WhatsAppBot:
         self.logger.info(f"File task {label}: starting ({spec.get('model')}, diarize={spec.get('diarize')})")
         worker = threading.Thread(target=transcribe, name="FileTranscribe", daemon=True)
         worker.start()
+        reported = None
         while worker.is_alive():
             worker.join(TASK_REPORT_INTERVAL)
             if worker.is_alive():
+                # Its activity moves only with its progress, so a file that stops
+                # advancing still shows as stuck while a long one does not.
+                now = (progress.get('percent'), progress.get('stage'))
+                if now != reported:
+                    reported = now
+                    self._set_activity(f"file {label} {now[0] or 0}% {now[1] or ''}".rstrip())
                 try:
                     self.queue.task_progress(handle, progress.get('percent'), progress.get('stage'))
                 except StaleJob:
@@ -365,12 +372,20 @@ class WhatsAppBot:
             self.logger.warning(f"File task {label}: finished, but no longer ours")
         except Exception as e:
             self.logger.error(f"File task {label}: handing back failed: {e}")
+        finally:
+            # Each file task is a thread of its own: once it ends, nothing is left to watch.
+            self._clear_activity()
 
     def _set_activity(self, activity):
         """Update current thread's activity for monitoring."""
         thread_name = threading.current_thread().name
         with self.activity_lock:
             self.worker_activity[thread_name] = (activity, time.time())
+
+    def _clear_activity(self):
+        """Stop monitoring the current thread, which is ending."""
+        with self.activity_lock:
+            self.worker_activity.pop(threading.current_thread().name, None)
 
     def _monitor_threads(self):
         """Periodically log thread activity to detect stuck workers."""
