@@ -337,6 +337,7 @@ def main():
         # model stubbed too: two seconds of sound, heard as Turbo's word and one more)
         whatsapp_bot.file_compare.samples = lambda path: [0.0] * 32000
         whatsapp_bot.file_compare.zipformer_text = lambda sound: "שלום עולם"
+        whatsapp_bot.file_compare.recognizer = lambda: None
         running.clear()
         register("real-2", "g:r2")
         got = wait(secs=5)

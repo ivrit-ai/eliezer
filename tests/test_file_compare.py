@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
@@ -39,8 +40,9 @@ def main():
           file_compare.site_of("https://app.ivrit.ai/media/abc?sig=1") == "https://app.ivrit.ai")
 
     # ===== the report: numbers only, Turbo's words as the reference
-    original = file_compare.zipformer_text
+    original = file_compare.zipformer_text, file_compare.recognizer
     file_compare.zipformer_text = lambda sound: "שלום עולם מה"
+    file_compare.recognizer = lambda: time.sleep(1)  # a first load, downloading the model
     try:
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "a.wav")
@@ -53,11 +55,12 @@ def main():
             check("the report carries the sound's length, both runs' times and the edge",
                   abs(body["audioSeconds"] - 2) < 0.05 and body["seconds"] == 3.5 and body["otherSeconds"] >= 0
                   and body["platform"] == "edge" and body["device"] == "azure-3-t4" and body["gpu"] == "Tesla T4", body)
+            check("the zipformer's time leaves out loading it", body["otherSeconds"] < 0.5, body)
             check("no words anywhere in the report", not any("שלום" in str(v) for v in body.values()))
             check("a transcript with no words is not compared",
                   file_compare.report_body(spec, [{"text": " ... "}], path, 1, "e", None, "a") is None)
     finally:
-        file_compare.zipformer_text = original
+        file_compare.zipformer_text, file_compare.recognizer = original
 
     # ===== the zipformer itself, when installed
     try:

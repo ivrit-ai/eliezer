@@ -111,6 +111,8 @@ def report_body(spec, segments, path, seconds, device, gpu, app):
     if not reference:
         return None
     sound = samples(path)
+    # Loaded (and, the first time, downloaded) before the clock starts: its time is the run's.
+    recognizer()
     started = time.time()
     other = words(zipformer_text(sound))
     other_seconds = time.time() - started
