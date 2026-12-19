@@ -94,8 +94,10 @@ SPEC = {"url": "http://example.invalid/download/x", "model": "ivrit-ai/whisper-l
 SEGMENTS = [{"text": "שלום", "start": 0.0, "end": 1.0, "speakers": ["SPEAKER_00"], "words": [], "extra_data": {}}]
 
 
-# The app's server, as far as the edge sees it: the file behind a signed link.
+# The app's server, as far as the edge sees it: the file behind a signed link, and
+# where an edge reports a comparison with the zipformer.
 DOWNLOADS = []
+COMPARISONS = []
 
 
 class FakeAppServer(BaseHTTPRequestHandler):
@@ -105,6 +107,11 @@ class FakeAppServer(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "audio/ogg")
         self.end_headers()
         self.wfile.write(b"OggS" + b"\0" * 1000)
+
+    def do_POST(self):
+        COMPARISONS.append((self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+        self.send_response(204)
+        self.end_headers()
 
     def log_message(self, *args):
         pass
@@ -276,13 +283,16 @@ def main():
         from ivrit.types import Segment
 
         running = threading.Event()
+        sources = []
 
         class FakeFileModel:
             def __init__(self, model):
                 self.model = model
 
-            def transcribe(self, url, language, diarize, on_progress):
-                urllib.request.urlopen(url).read()
+            def transcribe(self, language, diarize, on_progress, url=None, path=None):
+                sources.append(path or url)
+                if url:
+                    urllib.request.urlopen(url).read()
                 running.set()
                 for i in range(1, 5):
                     on_progress({"step_fraction": i / 4, "description": "Transcribing audio"})
@@ -317,6 +327,41 @@ def main():
             time.sleep(0.5)
         check("the file runs to completion and its segments reach the app's server",
               t.get("status") == "done" and t.get("segments") == SEGMENTS, t)
+        with edge.activity_lock:
+            watched = dict(edge.worker_activity)
+        check("...and the finished file task leaves nothing for the monitor to call stuck",
+              "File" not in watched, watched)
+        check("...nor compares it: the server did not ask", COMPARISONS == [], COMPARISONS)
+
+        # ===== a short one the server wants compared with the zipformer (file_compare.py; its
+        # model stubbed too: two seconds of sound, heard as Turbo's word and one more)
+        whatsapp_bot.file_compare.samples = lambda path: [0.0] * 32000
+        whatsapp_bot.file_compare.zipformer_text = lambda sound: "שלום עולם"
+        running.clear()
+        register("real-2", "g:r2")
+        got = wait(secs=5)
+        check("the next file goes to the edges too", got.get("real-2", {}).get("pool") == "edges", got)
+        spec = dict(SPEC, url=f"http://127.0.0.1:{app_port}/download/real-2?t=signed", compare=True)
+        http("POST", "/credits/task", {"handle": got["real-2"]["handle"], "spec": spec})
+        deadline = time.time() + 30
+        while time.time() < deadline and not COMPARISONS:
+            time.sleep(0.5)
+        _, t = http("GET", "/credits/task/real-2")
+        check("compared: the edge fetches the file once, and Turbo reads that copy",
+              DOWNLOADS.count("/download/real-2?t=signed") == 1 and sources[-1] and not sources[-1].startswith("http"),
+              (DOWNLOADS, sources))
+        body = COMPARISONS[0][1] if COMPARISONS else {}
+        check("...the segments reach the app's server, then the numbers do, at its /compare",
+              t.get("status") == "done" and COMPARISONS and COMPARISONS[0][0] == "/compare"
+              and body.get("platform") == "edge" and body.get("device") == "edge-t" and body.get("audioSeconds") == 2.0
+              and (body.get("words"), body.get("otherWords"), body.get("edits")) == (1, 2, 1), (t.get("status"), COMPARISONS))
+        check("...with no words in it", "שלום" not in json.dumps(body, ensure_ascii=False), body)
+        time.sleep(1)
+        with edge.activity_lock:
+            watched = dict(edge.worker_activity)
+        check("...its copy deleted, and nothing left for the monitor",
+              not os.path.exists(sources[-1]) and "File" not in watched, (sources[-1], watched))
+
         conn.execute("UPDATE queue_messages SET visible_at = now() WHERE lane = 'interactive'")
         deadline = time.time() + 30
         while time.time() < deadline:
@@ -325,10 +370,6 @@ def main():
             time.sleep(0.5)
         check("done, the edge takes voice messages again",
               q("SELECT leased_by FROM queue_messages WHERE lane = 'interactive'") == [("edge-t",)])
-        with edge.activity_lock:
-            watched = dict(edge.worker_activity)
-        check("...and the finished file task leaves nothing for the monitor to call stuck",
-              "File" not in watched, watched)
     finally:
         hub.terminate()
         app_server.shutdown()

@@ -8,3 +8,6 @@ ivrit[all]==0.2.10
 # CTranslate2 4.9.4 applies Whisper's timestamp rules on the GPU (OpenNMT/CTranslate2#2231):
 # the same output, decoding with timestamps about 25% faster.
 ctranslate2==4.9.4
+# The zipformer the phones carry, run on the CPU over the app's short recordings to compare
+# with Turbo (file_compare.py); the version the Android app bundles (ivrit-app fetch-sherpa.sh).
+sherpa-onnx==1.13.8

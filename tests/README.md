@@ -8,6 +8,7 @@ using real audio generated with ffmpeg.
 | Suite | Covers |
 |---|---|
 | `test_srt.py` | Subtitles (`status_site/srt.py`), no Docker: validation of the segments edges send, SRT output (one cue per segment) with right-to-left marks. |
+| `test_file_compare.py` | The app's short recordings compared on the edge (`file_compare.py`), no Docker: words and edits counted as the site and the phones count them, the report's numbers (no words), where it goes, and the zipformer itself when sherpa-onnx is installed. |
 | `test_queue.py` | Queue mechanics: signed webhooks, dedup, batch splitting, expiry and the sweeper, poison messages, the overflow threshold, edge auth, long-polls, prompt SIGTERM, optional segments on completion. |
 | `test_whatsapp.py` | The WhatsApp path end to end: media through the hub, admission (10-minute cap, fleet-wide rate limits), transcripts-only WhatsApp replies, the pricing notice, long replies, send retries and resumption, safe completion retries, statistics. |
 | `test_telegram.py` | Telegram, linking and admin: link flow, delivery to Telegram, the reply policy and allowlist, unlink and blocked bots, groups and `/transcribe`, group and sent-message counters, recovery from media failures, videos answered with their transcript and an `.srt`, admins told when an edge stops reporting and when it is back. |
