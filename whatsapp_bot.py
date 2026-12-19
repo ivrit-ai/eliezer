@@ -10,6 +10,8 @@ With --files, a --local edge also transcribes the ivrit.ai app's files whenever 
 nothing else to do: idle, with no voice message waiting, the site hands it a file's
 task. It runs the file to completion as RunPod would for the app (stable-whisper, with
 speakers), taking no voice messages meanwhile, and hands back the segments.
+A short recording the app's server marks "compare" is then transcribed by the zipformer
+too, on the CPU, and how far apart the two are goes to that server (file_compare.py).
 """
 
 import os
@@ -18,6 +20,7 @@ import asyncio
 import tempfile
 import shutil
 import ivrit
+import file_compare
 from dotenv import load_dotenv
 import subprocess
 import logging
@@ -331,11 +334,28 @@ class WhatsAppBot:
                 if self.file_model is None or self.file_model.model != spec['model']:
                     self.file_model = None
                     self.file_model = ivrit.load_model(engine=spec.get('engine', 'stable-whisper'), model=spec['model'])
+                # A short recording the server wants compared is fetched here, while the
+                # lease is kept, and Turbo reads the same file the zipformer will;
+                # fetched or not, the file is transcribed.
+                source = {'url': spec['url']}
+                if spec.get('compare'):
+                    fd, path = tempfile.mkstemp()
+                    os.close(fd)
+                    outcome['sound'] = path
+                    try:
+                        file_compare.fetch(spec['url'], path)
+                        source = {'path': path}
+                    except Exception as e:
+                        self.logger.warning(f"File task {label}: could not fetch it to compare: {e}")
                 with self.transcription_semaphore:
+                    turbo_started = time.time()
                     result = self.file_model.transcribe(
-                        url=spec['url'], language=spec.get('language'), diarize=bool(spec.get('diarize')),
+                        **source, language=spec.get('language'), diarize=bool(spec.get('diarize')),
                         on_progress=on_progress)
+                    outcome['seconds'] = time.time() - turbo_started
                 outcome['segments'] = [dataclasses.asdict(s) for s in result['segments']]
+                if 'path' in source:
+                    outcome['compare'] = True
             except Exception as e:
                 outcome['error'] = str(e)
 
@@ -363,18 +383,41 @@ class WhatsAppBot:
                     self.logger.warning(f"File task {label}: progress report failed: {e}")
         seconds = time.time() - started
         try:
-            self.queue.task_done(handle, segments=outcome.get('segments'), error=outcome.get('error'))
-            if 'error' in outcome:
-                self.logger.error(f"File task {label} failed after {seconds:.0f}s: {outcome['error']}")
-            else:
-                self.logger.info(f"File task {label}: {len(outcome['segments'])} segments in {seconds:.0f}s")
-        except StaleJob:
-            self.logger.warning(f"File task {label}: finished, but no longer ours")
-        except Exception as e:
-            self.logger.error(f"File task {label}: handing back failed: {e}")
+            handed_back = False
+            try:
+                self.queue.task_done(handle, segments=outcome.get('segments'), error=outcome.get('error'))
+                handed_back = True
+                if 'error' in outcome:
+                    self.logger.error(f"File task {label} failed after {seconds:.0f}s: {outcome['error']}")
+                else:
+                    self.logger.info(f"File task {label}: {len(outcome['segments'])} segments in {seconds:.0f}s")
+            except StaleJob:
+                self.logger.warning(f"File task {label}: finished, but no longer ours")
+            except Exception as e:
+                self.logger.error(f"File task {label}: handing back failed: {e}")
+            # Compared only once handed back: a file handed back again elsewhere is compared there.
+            if handed_back and outcome.get('compare'):
+                self._set_activity(f"file {label} compare")
+                self.compare_file(label, spec, outcome['segments'], outcome['sound'], outcome['seconds'])
         finally:
+            if 'sound' in outcome:
+                os.unlink(outcome['sound'])
             # Each file task is a thread of its own: once it ends, nothing is left to watch.
             self._clear_activity()
+
+    def compare_file(self, label, spec, segments, sound, seconds):
+        """The zipformer over a file Turbo transcribed in `seconds`, reported to the file's
+        server; anything wrong only leaves it uncompared."""
+        try:
+            body = file_compare.report_body(spec, segments, sound, seconds, self.instance_id, file_compare.gpu_name(),
+                                            f"ivrit {ivrit.__version__}")
+            if body is None:
+                return
+            file_compare.send(spec, body)
+            self.logger.info(f"File task {label}: compared, {body['edits']} edits over {body['words']} words "
+                             f"(zipformer {body['otherSeconds']:.1f}s for {body['audioSeconds']:.0f}s)")
+        except Exception as e:
+            self.logger.warning(f"File task {label}: could not compare with the zipformer: {e}")
 
     def _set_activity(self, activity):
         """Update current thread's activity for monitoring."""
