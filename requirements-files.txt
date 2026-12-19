@@ -2,11 +2,9 @@
 # --local --files): stable-ts and speakers (pyannote), as the app's RunPod worker runs.
 python-dotenv==1.0.1
 requests
-ivrit[all]==0.2.9
-# CTranslate2 4.9.3 with Whisper's timestamp rules on the GPU (OpenNMT/CTranslate2#2231):
-# the same output, decoding with timestamps about 25% faster. PyPI's otherwise.
-ctranslate2 @ https://github.com/ivrit-ai/CTranslate2/releases/download/v4.9.3-ivrit1/ctranslate2-4.9.3+ivrit1-cp310-cp310-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl ; sys_platform == "linux" and platform_machine == "x86_64" and python_version == "3.10"
-ctranslate2 @ https://github.com/ivrit-ai/CTranslate2/releases/download/v4.9.3-ivrit1/ctranslate2-4.9.3+ivrit1-cp311-cp311-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl ; sys_platform == "linux" and platform_machine == "x86_64" and python_version == "3.11"
-ctranslate2 @ https://github.com/ivrit-ai/CTranslate2/releases/download/v4.9.3-ivrit1/ctranslate2-4.9.3+ivrit1-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl ; sys_platform == "linux" and platform_machine == "x86_64" and python_version == "3.12"
-ctranslate2 @ https://github.com/ivrit-ai/CTranslate2/releases/download/v4.9.3-ivrit1/ctranslate2-4.9.3+ivrit1-cp313-cp313-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl ; sys_platform == "linux" and platform_machine == "x86_64" and python_version == "3.13"
-ctranslate2>=4.0,<5 ; sys_platform != "linux" or platform_machine != "x86_64" or python_version < "3.10" or python_version >= "3.14"
+# 0.2.10 keeps the speaker model loaded between files and embeds speakers with cuDNN again,
+# its plan cache capped so memory stays flat: diarization about 2.5 s faster per file.
+ivrit[all]==0.2.10
+# CTranslate2 4.9.4 applies Whisper's timestamp rules on the GPU (OpenNMT/CTranslate2#2231):
+# the same output, decoding with timestamps about 25% faster.
+ctranslate2==4.9.4
