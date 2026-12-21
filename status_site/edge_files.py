@@ -264,11 +264,14 @@ async def submit(request: Request, holder: str = Depends(_holder)):
     return {"ok": True}
 
 
-def _task(job_id):
+def _task(job_id, app):
+    # An app with a token of its own reads only its own jobs' tasks.
+    mine, scope = ("AND EXISTS (SELECT 1 FROM credit_jobs c WHERE c.job_id = t.job_id "
+                   "AND coalesce(c.spec->>'app', '') = %s)", (app,)) if app else ("", ())
     with db.pool().connection() as conn, conn.cursor() as cur:
         cur.execute(
-            "SELECT status, progress, error, attempts, segments FROM edge_tasks WHERE job_id = %s;",
-            (job_id,),
+            f"SELECT status, progress, error, attempts, segments FROM edge_tasks t WHERE t.job_id = %s {mine};",
+            (job_id, *scope),
         )
         row = cur.fetchone()
     if row is None:
@@ -281,10 +284,10 @@ def _task(job_id):
 
 
 @edge_files_api.get("/credits/task/{job_id}")
-async def task(job_id: str, holder: str = Depends(_holder)):
+async def task(request: Request, job_id: str, holder: str = Depends(_holder)):
     """The job's task: {status: queued|running|done|failed, attempts, progress?, error?,
     segments? (once done)}. 404 if it has none."""
-    found = await run_in_threadpool(_task, job_id)
+    found = await run_in_threadpool(_task, job_id, request.state.app)
     if found is None:
         raise HTTPException(status_code=404, detail="no task")
     return found

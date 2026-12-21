@@ -22,6 +22,16 @@ Quota: a job charged to the shared endpoint is charged at registration, against 
 owner's weekly bucket (limits.py), and refunded once if it ends with no transcript.
 An admin may give one owner a cap of their own (POST /quota, limits.set_cap); the
 refill rate stays everyone's.
+
+Background jobs (galatz's radio hours) wait in a lane of their own: granted only from
+the edges, and only while no short or long file of any app waits, so they use the
+edges' idle time - never RunPod, never ahead of anyone's own file - and wait up to
+FILE_BACKGROUND_MAX_AGE (a week) for it. They are not charged.
+
+More than one app server may share the hub (staging and galatz beside production): a
+server that names its app ("app" when registering and waiting) is granted only that
+app's jobs, and one that names none (production) only jobs of none. A server with a
+token of its own (APP_TOKENS) is always its token's app.
 """
 
 import hmac
@@ -45,9 +55,14 @@ log = logging.getLogger(__name__)
 
 # The app's server - the only holder of credits - authenticates with this.
 APP_SERVER_TOKEN = os.environ.get("APP_SERVER_TOKEN", "")
+# Other servers holding credits, each its own token and app: "galatz=<token>,...".
+APP_TOKENS = {
+    app.strip(): token.strip()
+    for app, _, token in (item.partition("=") for item in os.environ.get("APP_TOKENS", "").split(",") if "=" in item)
+}
 
-SHORT, LONG, BYOK = "file_short", "file_long", "byok"
-LANES = (SHORT, LONG, BYOK)
+SHORT, LONG, BYOK, BACKGROUND = "file_short", "file_long", "byok", "file_background"
+LANES = (SHORT, LONG, BYOK, BACKGROUND)
 RUNPOD = "runpod"
 
 # Files up to this long go in the short lane (transcribe.ivrit.ai's threshold).
@@ -60,8 +75,10 @@ LANE_CAPS = {
     lane.strip(): int(cap)
     for lane, _, cap in (item.partition("=") for item in os.environ.get("FILE_LANE_CAPS", "").split(",") if "=" in item)
 }
-# How long a file may wait for a slot before it is given up on.
+# How long a file may wait for a slot before it is given up on; a background one waits
+# for idle edges, so longer.
 FILE_MAX_AGE = int(os.environ.get("FILE_MAX_AGE_SECONDS", str(24 * 3600)))
+FILE_BACKGROUND_MAX_AGE = int(os.environ.get("FILE_BACKGROUND_MAX_AGE_SECONDS", str(7 * 24 * 3600)))
 # A credit lapses this long after its last heartbeat.
 CREDIT_LEASE = int(os.environ.get("CREDIT_LEASE_SECONDS", "300"))
 # A job running longer than this is told to stop (RunPod's own limit is lower).
@@ -78,6 +95,18 @@ KEEP_SECONDS = 7 * 24 * 3600
 
 JOB_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 OWNER = re.compile(r"^[A-Za-z0-9_:.@+-]{1,200}$")
+APP = re.compile(r"^[a-z0-9-]{1,40}$")
+
+
+def _app(request, payload) -> str:
+    """The app server a request speaks for ("" for production): its token's, or the one
+    it names; 400 for a bad name."""
+    if request.state.app:
+        return request.state.app
+    app = payload.get("app") or ""
+    if app and not (isinstance(app, str) and APP.match(app)):
+        raise HTTPException(status_code=400, detail="bad app")
+    return app
 
 
 def init_db(cur):
@@ -168,10 +197,11 @@ def _capacity(cur):
     return DEFAULT_RUNPOD_CAPACITY if capacity is None else capacity
 
 
-def _grant(cur, lanes, pool, n, holder):
-    """Grant up to n credits for jobs in these lanes, from this pool (or each owner's
-    own pool, for byok). The caller holds the pool's lock."""
-    params = queue_api._params(lanes=list(lanes))
+def _grant(cur, lanes, pool, n, holder, app):
+    """Grant up to n credits for jobs in these lanes (in this order: a lane's jobs only
+    once the lanes before it have none waiting), from this pool (or each owner's own
+    pool, for byok), of this app server's jobs. The caller holds the pool's lock."""
+    params = queue_api._params(lanes=list(lanes), app=app)
     cur.execute(
         f"""
         WITH live AS (
@@ -184,6 +214,7 @@ def _grant(cur, lanes, pool, n, holder):
                  coalesce((q.spec->>'max_running')::int, 1) AS cap
           FROM queue_messages q LEFT JOIN live l ON l.owner = q.owner
           WHERE {queue_api.LEASABLE} AND q.lane = ANY(%(lanes)s) AND NOT q.cancel_requested
+            AND coalesce(q.spec->>'app', '') = %(app)s
         )
         SELECT id, lane, owner, backend_ref FROM ranked WHERE slot <= cap
         ORDER BY array_position(%(lanes)s, lane), slot, id
@@ -202,7 +233,10 @@ def _grant(cur, lanes, pool, n, holder):
         cur.execute(f"SELECT lane, count(*) AS n FROM queue_messages WHERE pool = %s AND {queue_api.LIVE} GROUP BY lane;",
                     (pool,))
         running = {r["lane"]: r["n"] for r in cur.fetchall()}
-        caps = {SHORT: capacity, LONG: max(1, math.floor(capacity * LONG_SHARE)), **lane_caps}
+        # Background jobs leave one edge slot free, so a file arriving meanwhile is not
+        # sent to RunPod for want of an edge.
+        caps = {SHORT: capacity, LONG: max(1, math.floor(capacity * LONG_SHARE)), BACKGROUND: capacity - 1,
+                **lane_caps}
         lane_free = {lane: caps.get(lane, capacity) - running.get(lane, 0) for lane in lanes}
         for c in candidates:
             if len(chosen) >= n:
@@ -254,17 +288,20 @@ def _grant(cur, lanes, pool, n, holder):
     return granted
 
 
-def _try_wait(n, byok, holder):
+def _try_wait(n, byok, holder, app):
     with db.pool().connection() as conn, conn.cursor() as cur:
         granted = []
         queue_api.lock_pool(cur, edge_files.EDGES)
-        granted += _grant(cur, (SHORT, LONG), edge_files.EDGES, n, holder)
+        granted += _grant(cur, (SHORT, LONG), edge_files.EDGES, n, holder, app)
         if len(granted) < n:
             queue_api.lock_pool(cur, RUNPOD)
-            granted += _grant(cur, (SHORT, LONG), RUNPOD, n - len(granted), holder)
+            granted += _grant(cur, (SHORT, LONG), RUNPOD, n - len(granted), holder, app)
+        # The edges' idle time, once no one's own file, of any app, is left waiting.
+        if len(granted) < n and not _waiting(cur, (SHORT, LONG)):
+            granted += _grant(cur, (BACKGROUND,), edge_files.EDGES, n - len(granted), holder, app)
         if byok and len(granted) < n:
             queue_api.lock_pool(cur, BYOK)
-            granted += _grant(cur, (BYOK,), None, n - len(granted), holder)
+            granted += _grant(cur, (BYOK,), None, n - len(granted), holder, app)
         conn.commit()
     return [
         {
@@ -281,14 +318,38 @@ def _try_wait(n, byok, holder):
     ]
 
 
+def _waiting(cur, lanes):
+    """Whether any job of these lanes waits for a credit."""
+    cur.execute(
+        f"SELECT 1 FROM queue_messages q WHERE {queue_api.LEASABLE} AND q.lane = ANY(%(lanes)s) "
+        f"AND NOT q.cancel_requested LIMIT 1;",
+        queue_api._params(lanes=list(lanes)),
+    )
+    return cur.fetchone() is not None
+
+
 # --- the app server's API
 
 def require_holder(request: Request):
     header = request.headers.get("Authorization", "")
     token = header[len("Bearer "):] if header.startswith("Bearer ") else ""
-    if not APP_SERVER_TOKEN or not hmac.compare_digest(token.encode(), APP_SERVER_TOKEN.encode()):
-        raise HTTPException(status_code=401, detail="unauthorized")
+    if APP_SERVER_TOKEN and hmac.compare_digest(token.encode(), APP_SERVER_TOKEN.encode()):
+        request.state.app = None
+    else:
+        request.state.app = next(
+            (app for app, own in APP_TOKENS.items() if own and hmac.compare_digest(token.encode(), own.encode())), None)
+        if not request.state.app:
+            raise HTTPException(status_code=401, detail="unauthorized")
     return request.headers.get("X-Instance-Id") or "app"
+
+
+def require_production(request: Request):
+    """The production server alone: other apps' tokens may not reach users' jobs or
+    quotas."""
+    holder = require_holder(request)
+    if request.state.app:
+        raise HTTPException(status_code=403, detail="production only")
+    return holder
 
 
 credits_api = APIRouter(prefix="/credits")
@@ -368,7 +429,7 @@ def _view(row):
     return out
 
 
-def _register(payload):
+def _register(payload, app, own_token):
     job_id, owner = payload.get("job_id"), payload.get("owner")
     if not (isinstance(job_id, str) and JOB_ID.match(job_id)):
         raise HTTPException(status_code=400, detail="bad job_id")
@@ -381,11 +442,15 @@ def _register(payload):
     if not (0 < duration < 100 * 3600):
         raise HTTPException(status_code=400, detail="bad duration")
     byok = bool(payload.get("byok"))
-    lane = BYOK if byok else (SHORT if duration <= SHORT_SECONDS else LONG)
+    # A server with a token of its own (galatz) has the edges' idle time only, never RunPod.
+    background = (bool(payload.get("background")) or own_token) and not byok
+    lane = BYOK if byok else BACKGROUND if background else (SHORT if duration <= SHORT_SECONDS else LONG)
     max_running = max(1, min(int(payload.get("max_running") or 1), 50))
-    charge = bool(payload.get("charge", True)) and not byok
+    charge = bool(payload.get("charge", True)) and not byok and not background
     spec = payload.get("spec") if isinstance(payload.get("spec"), dict) else {}
     spec = {**spec, "max_running": max_running}
+    if app:
+        spec["app"] = app
 
     with db.pool().connection() as conn, conn.cursor() as cur:
         # One owner at a time, so two registrations cannot both pass the counts.
@@ -393,7 +458,7 @@ def _register(payload):
         cur.execute(f"SELECT {VIEW} FROM credit_jobs WHERE job_id = %s;", (job_id,))
         existing = cur.fetchone()
         if existing:
-            if existing["owner"] != owner:
+            if existing["owner"] != owner or (existing["spec"] or {}).get("app", "") != app:
                 raise HTTPException(status_code=409, detail="job_id taken")
             return _with_eta(cur, [_view(existing)])[0], False
         cur.execute(
@@ -415,7 +480,8 @@ def _register(payload):
             (job_id, owner, lane, duration, charge, json.dumps(spec)),
         )
         queue_api.enqueue(cur, "files", json.dumps({"job_id": job_id}), time.time(), job_id,
-                          lane=lane, owner=owner, spec=spec, max_age=FILE_MAX_AGE)
+                          lane=lane, owner=owner, spec=spec,
+                          max_age=FILE_BACKGROUND_MAX_AGE if background else FILE_MAX_AGE)
         conn.commit()
         cur.execute(f"SELECT {VIEW} FROM credit_jobs WHERE job_id = %s;", (job_id,))
         return _with_eta(cur, [_view(cur.fetchone())])[0], True
@@ -424,24 +490,27 @@ def _register(payload):
 @credits_api.post("/jobs")
 async def register(request: Request, holder: str = Depends(require_holder)):
     """A file ready to transcribe: {job_id, owner, duration, byok?, max_running?,
-    charge?, spec?}. Answers 201 with the job (position, eta_seconds); 200 if this
+    charge?, background?, app?, spec?}. Answers 201 with the job (position, eta_seconds;
+    none for a background job, which waits for idle edges); 200 if this
     job_id was already registered; 402 {error: quota, remaining_seconds,
     wait_seconds} when the owner's weekly quota lacks the time; 429 when too many wait."""
     payload = await queue_api._json_body(request)
-    view, created = await run_in_threadpool(_register, payload)
+    view, created = await run_in_threadpool(_register, payload, _app(request, payload), bool(request.state.app))
     return JSONResponse(view, status_code=201 if created else 200)
 
 
 @credits_api.post("/wait")
 async def wait(request: Request, holder: str = Depends(require_holder)):
-    """Long-poll for credits: {max, wait, byok}. Each grant is a job the caller may
+    """Long-poll for credits: {max, wait, byok, app?}. Each grant is a job the caller may
     start now, with its handle, spec, pool ("edges": run it as an edge task,
-    edge_files.py), and backend_ref if a previous holder had submitted it already."""
+    edge_files.py), and backend_ref if a previous holder had submitted it already.
+    Only the jobs of the caller's app (none: production's)."""
     payload = await queue_api._json_body(request)
     n = max(1, min(int(payload.get("max", 1)), queue_api.MAX_BATCH))
     secs = max(0, min(int(payload.get("wait", 0)), queue_api.MAX_WAIT_SECONDS))
     byok = bool(payload.get("byok", True))
-    grants = await queue_api.long_poll(lambda: _try_wait(n, byok, holder), secs)
+    app = _app(request, payload)
+    grants = await queue_api.long_poll(lambda: _try_wait(n, byok, holder, app), secs)
     return {"grants": grants or []}
 
 
@@ -567,7 +636,7 @@ def _cancel(job_id, owner):
 
 
 @credits_api.post("/cancel")
-async def cancel(request: Request, holder: str = Depends(require_holder)):
+async def cancel(request: Request, holder: str = Depends(require_production)):
     """{job_id, owner}: a waiting job is cancelled (and refunded) at once; a running one
     is told to stop through its holder's next heartbeat."""
     payload = await queue_api._json_body(request)
@@ -576,24 +645,26 @@ async def cancel(request: Request, holder: str = Depends(require_holder)):
     return {"state": await run_in_threadpool(_cancel, payload["job_id"], payload["owner"])}
 
 
-def _jobs(owner, ids):
+def _jobs(owner, ids, app):
+    # An app with a token of its own sees only its own jobs; production sees all.
+    mine, scope = ("AND coalesce(spec->>'app', '') = %s", (app,)) if app else ("", ())
     with db.pool().connection() as conn, conn.cursor() as cur:
         if ids:
-            cur.execute(f"SELECT {VIEW} FROM credit_jobs WHERE job_id = ANY(%s);", (ids,))
+            cur.execute(f"SELECT {VIEW} FROM credit_jobs WHERE job_id = ANY(%s) {mine};", (ids, *scope))
         else:
-            cur.execute(f"SELECT {VIEW} FROM credit_jobs WHERE owner = %s ORDER BY created_at DESC LIMIT 200;",
-                        (owner,))
+            cur.execute(f"SELECT {VIEW} FROM credit_jobs WHERE owner = %s {mine} ORDER BY created_at DESC LIMIT 200;",
+                        (owner, *scope))
         return _with_eta(cur, [_view(r) for r in cur.fetchall()])
 
 
 @credits_api.get("/jobs")
-async def jobs(owner: str = "", ids: str = "", holder: str = Depends(require_holder)):
+async def jobs(request: Request, owner: str = "", ids: str = "", holder: str = Depends(require_holder)):
     """An owner's jobs (?owner=), or specific ones (?ids=a,b), with queue position and
     eta_seconds for those waiting or running."""
     id_list = [i for i in ids.split(",") if i][:500]
     if not owner and not id_list:
         raise HTTPException(status_code=400, detail="owner or ids required")
-    return {"jobs": await run_in_threadpool(_jobs, owner, id_list)}
+    return {"jobs": await run_in_threadpool(_jobs, owner, id_list, request.state.app)}
 
 
 def _quota_view(bucket):
@@ -607,7 +678,7 @@ def _quota(owner):
 
 
 @credits_api.get("/quota")
-async def quota(owner: str, holder: str = Depends(require_holder)):
+async def quota(owner: str, holder: str = Depends(require_production)):
     return await run_in_threadpool(_quota, owner)
 
 
@@ -629,7 +700,7 @@ def _set_cap(payload):
 
 
 @credits_api.post("/quota")
-async def set_quota(request: Request, holder: str = Depends(require_holder)):
+async def set_quota(request: Request, holder: str = Depends(require_production)):
     """An owner's weekly cap, set by an admin of the app: {owner, cap_seconds} in place
     of everyone's (raising it gives them the difference at once), or cap_seconds null
     for everyone's again. Answers the bucket as GET /quota does."""
