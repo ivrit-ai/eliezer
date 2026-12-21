@@ -2,8 +2,9 @@
 the edges taking files less the reserve, edges before RunPod, tasks handed over under
 an edges credit only, voice messages before tasks, one task per idle edge, progress
 and segments back to the app's server, retried results, lapsed task leases taken by
-another edge, a lapsed credit going back to the edges, unclaimed tasks, and the real
-edge running a file to completion (model stubbed) while taking no voice message.
+another edge, a lapsed credit going back to the edges, unclaimed tasks, app servers
+granted only their own app's jobs, and the real edge running a file to completion (model
+stubbed) while taking no voice message.
 Against a throwaway Postgres; see tests/README.md."""
 
 import json
@@ -271,6 +272,26 @@ def main():
         check("a file RunPod already runs goes back to RunPod, though the edges have room",
               got.get("f-5", {}).get("pool") == "runpod", got)
         http("POST", "/credits/done", {"handle": got["f-5"]["handle"], "status": "done"})
+        conn.execute("DELETE FROM queue_messages")
+
+        done = lambda g: http("POST", "/credits/done", {"handle": g["handle"], "status": "done"})  # noqa: E731
+
+        # --- app servers: each granted only its own app's jobs (staging beside production)
+        st, _ = http("POST", "/credits/jobs", {"job_id": "stg-1", "owner": "g:s", "duration": 60, "charge": False,
+                                               "app": "staging"})
+        check("a job registered for an app (staging)", st == 201, st)
+        check("...is never granted to the server of no app (production)", "stg-1" not in wait())
+        st, body = http("POST", "/credits/wait", {"max": 5, "wait": 0, "byok": False, "app": "staging"})
+        grants = {g["job_id"]: g for g in body["grants"]}
+        check("...but to staging's server", set(grants) == {"stg-1"}, body)
+        done(grants["stg-1"])
+        register("prod-1", "g:p")
+        st, body = http("POST", "/credits/wait", {"max": 5, "wait": 0, "byok": False, "app": "staging"})
+        check("staging's server is never granted production's jobs", body["grants"] == [], body)
+        got = wait()
+        done(got["prod-1"])
+        st, _ = http("POST", "/credits/jobs", {"job_id": "bad-app", "owner": "g:b", "duration": 60, "app": "Staging!"})
+        check("an app name of another form -> 400", st == 400, st)
         conn.execute("DELETE FROM queue_messages")
 
         # ===== the real edge (model stubbed)

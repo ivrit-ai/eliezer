@@ -22,6 +22,10 @@ Quota: a job charged to the shared endpoint is charged at registration, against 
 owner's weekly bucket (limits.py), and refunded once if it ends with no transcript.
 An admin may give one owner a cap of their own (POST /quota, limits.set_cap); the
 refill rate stays everyone's.
+
+More than one app server may share the hub (staging beside production): a server that
+names its app ("app" when registering and waiting) is granted only that app's jobs,
+and one that names none (production) only jobs of none.
 """
 
 import hmac
@@ -78,6 +82,15 @@ KEEP_SECONDS = 7 * 24 * 3600
 
 JOB_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 OWNER = re.compile(r"^[A-Za-z0-9_:.@+-]{1,200}$")
+APP = re.compile(r"^[a-z0-9-]{1,40}$")
+
+
+def _app(payload) -> str:
+    """The app server a request speaks for ("" for production), or 400."""
+    app = payload.get("app") or ""
+    if app and not (isinstance(app, str) and APP.match(app)):
+        raise HTTPException(status_code=400, detail="bad app")
+    return app
 
 
 def init_db(cur):
@@ -168,10 +181,10 @@ def _capacity(cur):
     return DEFAULT_RUNPOD_CAPACITY if capacity is None else capacity
 
 
-def _grant(cur, lanes, pool, n, holder):
+def _grant(cur, lanes, pool, n, holder, app):
     """Grant up to n credits for jobs in these lanes, from this pool (or each owner's
-    own pool, for byok). The caller holds the pool's lock."""
-    params = queue_api._params(lanes=list(lanes))
+    own pool, for byok), of this app server's jobs. The caller holds the pool's lock."""
+    params = queue_api._params(lanes=list(lanes), app=app)
     cur.execute(
         f"""
         WITH live AS (
@@ -184,6 +197,7 @@ def _grant(cur, lanes, pool, n, holder):
                  coalesce((q.spec->>'max_running')::int, 1) AS cap
           FROM queue_messages q LEFT JOIN live l ON l.owner = q.owner
           WHERE {queue_api.LEASABLE} AND q.lane = ANY(%(lanes)s) AND NOT q.cancel_requested
+            AND coalesce(q.spec->>'app', '') = %(app)s
         )
         SELECT id, lane, owner, backend_ref FROM ranked WHERE slot <= cap
         ORDER BY array_position(%(lanes)s, lane), slot, id
@@ -254,17 +268,17 @@ def _grant(cur, lanes, pool, n, holder):
     return granted
 
 
-def _try_wait(n, byok, holder):
+def _try_wait(n, byok, holder, app):
     with db.pool().connection() as conn, conn.cursor() as cur:
         granted = []
         queue_api.lock_pool(cur, edge_files.EDGES)
-        granted += _grant(cur, (SHORT, LONG), edge_files.EDGES, n, holder)
+        granted += _grant(cur, (SHORT, LONG), edge_files.EDGES, n, holder, app)
         if len(granted) < n:
             queue_api.lock_pool(cur, RUNPOD)
-            granted += _grant(cur, (SHORT, LONG), RUNPOD, n - len(granted), holder)
+            granted += _grant(cur, (SHORT, LONG), RUNPOD, n - len(granted), holder, app)
         if byok and len(granted) < n:
             queue_api.lock_pool(cur, BYOK)
-            granted += _grant(cur, (BYOK,), None, n - len(granted), holder)
+            granted += _grant(cur, (BYOK,), None, n - len(granted), holder, app)
         conn.commit()
     return [
         {
@@ -384,8 +398,11 @@ def _register(payload):
     lane = BYOK if byok else (SHORT if duration <= SHORT_SECONDS else LONG)
     max_running = max(1, min(int(payload.get("max_running") or 1), 50))
     charge = bool(payload.get("charge", True)) and not byok
+    app = _app(payload)
     spec = payload.get("spec") if isinstance(payload.get("spec"), dict) else {}
     spec = {**spec, "max_running": max_running}
+    if app:
+        spec["app"] = app
 
     with db.pool().connection() as conn, conn.cursor() as cur:
         # One owner at a time, so two registrations cannot both pass the counts.
@@ -424,7 +441,7 @@ def _register(payload):
 @credits_api.post("/jobs")
 async def register(request: Request, holder: str = Depends(require_holder)):
     """A file ready to transcribe: {job_id, owner, duration, byok?, max_running?,
-    charge?, spec?}. Answers 201 with the job (position, eta_seconds); 200 if this
+    charge?, app?, spec?}. Answers 201 with the job (position, eta_seconds); 200 if this
     job_id was already registered; 402 {error: quota, remaining_seconds,
     wait_seconds} when the owner's weekly quota lacks the time; 429 when too many wait."""
     payload = await queue_api._json_body(request)
@@ -434,14 +451,16 @@ async def register(request: Request, holder: str = Depends(require_holder)):
 
 @credits_api.post("/wait")
 async def wait(request: Request, holder: str = Depends(require_holder)):
-    """Long-poll for credits: {max, wait, byok}. Each grant is a job the caller may
+    """Long-poll for credits: {max, wait, byok, app?}. Each grant is a job the caller may
     start now, with its handle, spec, pool ("edges": run it as an edge task,
-    edge_files.py), and backend_ref if a previous holder had submitted it already."""
+    edge_files.py), and backend_ref if a previous holder had submitted it already.
+    Only the jobs of the caller's app (none: production's)."""
     payload = await queue_api._json_body(request)
     n = max(1, min(int(payload.get("max", 1)), queue_api.MAX_BATCH))
     secs = max(0, min(int(payload.get("wait", 0)), queue_api.MAX_WAIT_SECONDS))
     byok = bool(payload.get("byok", True))
-    grants = await queue_api.long_poll(lambda: _try_wait(n, byok, holder), secs)
+    app = _app(payload)
+    grants = await queue_api.long_poll(lambda: _try_wait(n, byok, holder, app), secs)
     return {"grants": grants or []}
 
 
