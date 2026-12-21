@@ -2,8 +2,9 @@
 the edges taking files less the reserve, edges before RunPod, tasks handed over under
 an edges credit only, voice messages before tasks, one task per idle edge, progress
 and segments back to the app's server, retried results, lapsed task leases taken by
-another edge, a lapsed credit going back to the edges, unclaimed tasks, app servers
-granted only their own app's jobs, and the real edge running a file to completion (model
+another edge, a lapsed credit going back to the edges, unclaimed tasks, background files
+(galatz's radio hours: the edges' idle time only, never RunPod), app servers granted
+only their own app's jobs, a server's own token binding it to its app, and the real edge running a file to completion (model
 stubbed) while taking no voice message.
 Against a throwaway Postgres; see tests/README.md."""
 
@@ -133,6 +134,7 @@ def main():
     time.sleep(1)
     dburl = f"postgresql://postgres:pw@127.0.0.1:{pg_port}/postgres"
     env = dict(os.environ, DATABASE_URL=dburl, QUEUE_TOKEN=QUEUE_TOKEN, APP_SERVER_TOKEN=TOKEN,
+               APP_TOKENS="galatz=galatz-token",
                CREDIT_POOLS="runpod=1", CREDIT_LEASE_SECONDS="4", EDGE_TASK_LEASE_SECONDS="3",
                EDGE_FILE_RESERVE="1", EDGE_TASK_UNCLAIMED_SECONDS="6", QUEUE_SWEEP_INTERVAL_SECONDS="1",
                PORT=str(hub_port), WHATSAPP_GRAPH_URL="http://127.0.0.1:9", TELEGRAM_API_URL="http://127.0.0.1:9")
@@ -274,7 +276,33 @@ def main():
         http("POST", "/credits/done", {"handle": got["f-5"]["handle"], "status": "done"})
         conn.execute("DELETE FROM queue_messages")
 
+        # --- background files (galatz's radio hours): the edges' idle time only
         done = lambda g: http("POST", "/credits/done", {"handle": g["handle"], "status": "done"})  # noqa: E731
+        for edge in ("gpu-1", "gpu-2"):
+            lease(edge)  # both still taking files: room for one
+        st, view = http("POST", "/credits/jobs", {"job_id": "bg-1", "owner": "s:u", "duration": 60, "background": True})
+        row = q("SELECT lane, charged FROM credit_jobs WHERE job_id = 'bg-1'")
+        check("a background file waits in a lane of its own, charged nothing, with no estimate",
+              st == 201 and row == [("file_background", False)] and "eta_seconds" not in view, (st, view, row))
+        age = q("SELECT extract(epoch FROM expires_at - sent_at)::int FROM queue_messages WHERE job_id = 'bg-1'")
+        check("...and may wait a week, not a day", age and age[0][0] >= 6 * 24 * 3600, age)
+        register("own-1", "g:own-1")
+        register("own-2", "g:own-2")
+        got = wait()
+        check("files of people's own take the edges and RunPod first",
+              {j: g["pool"] for j, g in got.items()} == {"own-1": "edges", "own-2": "runpod"}, got)
+        done(got["own-2"])
+        check("with the edges busy and RunPod free, a background file is never sent to RunPod", wait() == {})
+        done(got["own-1"])
+        register("own-3", "g:own-3")
+        got = wait()
+        check("a free edges slot goes to someone's own file before a background one",
+              set(got) == {"own-3"} and got["own-3"]["pool"] == "edges", got)
+        done(got["own-3"])
+        got = wait()
+        check("with no one's own file waiting, the background file gets the edges' idle slot",
+              set(got) == {"bg-1"} and got["bg-1"]["pool"] == "edges", got)
+        done(got["bg-1"])
 
         # --- app servers: each granted only its own app's jobs (staging beside production)
         st, _ = http("POST", "/credits/jobs", {"job_id": "stg-1", "owner": "g:s", "duration": 60, "charge": False,
@@ -292,6 +320,33 @@ def main():
         done(got["prod-1"])
         st, _ = http("POST", "/credits/jobs", {"job_id": "bad-app", "owner": "g:b", "duration": 60, "app": "Staging!"})
         check("an app name of another form -> 400", st == 400, st)
+        conn.execute("DELETE FROM queue_messages")
+
+        # --- a server with a token of its own (galatz): always its token's app
+        gwait = lambda body: http("POST", "/credits/wait", {"max": 5, "wait": 0, "byok": False, **body},  # noqa: E731
+                                  token="galatz-token")[1]["grants"]
+        st, _ = http("POST", "/credits/jobs", {"job_id": "gz-1", "owner": "s:galatz", "duration": 3600,
+                                               "background": True}, token="galatz-token")
+        app_of = q("SELECT spec->>'app' FROM credit_jobs WHERE job_id = 'gz-1'")
+        check("a job registered with galatz's token is galatz's", st == 201 and app_of == [("galatz",)], (st, app_of))
+        st, _ = http("POST", "/credits/jobs", {"job_id": "gz-2", "owner": "s:galatz", "duration": 60, "app": ""},
+                     token="galatz-token")
+        app_of = q("SELECT spec->>'app' FROM credit_jobs WHERE job_id = 'gz-2'")
+        check("...even one naming no app (production's)", st == 201 and app_of == [("galatz",)], (st, app_of))
+        http("POST", "/credits/cancel", {"job_id": "gz-2", "owner": "s:galatz"}, token="galatz-token")
+        register("prod-2", "g:p")
+        check("galatz's server is never granted production's jobs, naming no app",
+              "prod-2" not in {g["job_id"] for g in gwait({"app": ""})})
+        check("...and its background hour waits while a file of production's waits", gwait({}) == [])
+        got = wait()
+        check("production's server is never granted galatz's", set(got) == {"prod-2"}, got)
+        done(got["prod-2"])
+        grants = {g["job_id"]: g for g in gwait({})}
+        check("with no one's file waiting, galatz's hour gets an idle edge",
+              set(grants) == {"gz-1"} and grants["gz-1"]["pool"] == "edges", grants)
+        done(grants["gz-1"])
+        st, _ = http("POST", "/credits/wait", {"max": 1, "wait": 0}, token="another-token")
+        check("a token of no server -> 401", st == 401, st)
         conn.execute("DELETE FROM queue_messages")
 
         # ===== the real edge (model stubbed)
