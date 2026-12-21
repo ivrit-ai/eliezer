@@ -356,6 +356,8 @@ def main():
         register("prod-2", "g:p")
         st, body = http("GET", "/credits/jobs?owner=g:p", token="galatz-token")
         st2, body2 = http("GET", "/credits/jobs?ids=prod-2,gz-1", token="galatz-token")
+        st, _ = http("POST", "/credits/jobs", {"job_id": "prod-2", "owner": "g:p", "duration": 60}, token="galatz-token")
+        check("...cannot read one by registering its job_id again -> 409", st == 409, st)
         check("galatz's token lists only galatz's jobs",
               body["jobs"] == [] and [j["job_id"] for j in body2["jobs"]] == ["gz-1"], (body, body2))
         check("galatz's server is never granted production's jobs, naming no app",

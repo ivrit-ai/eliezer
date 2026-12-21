@@ -458,7 +458,7 @@ def _register(payload, app, own_token):
         cur.execute(f"SELECT {VIEW} FROM credit_jobs WHERE job_id = %s;", (job_id,))
         existing = cur.fetchone()
         if existing:
-            if existing["owner"] != owner:
+            if existing["owner"] != owner or (existing["spec"] or {}).get("app", "") != app:
                 raise HTTPException(status_code=409, detail="job_id taken")
             return _with_eta(cur, [_view(existing)])[0], False
         cur.execute(
