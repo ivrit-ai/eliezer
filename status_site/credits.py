@@ -233,7 +233,10 @@ def _grant(cur, lanes, pool, n, holder, app):
         cur.execute(f"SELECT lane, count(*) AS n FROM queue_messages WHERE pool = %s AND {queue_api.LIVE} GROUP BY lane;",
                     (pool,))
         running = {r["lane"]: r["n"] for r in cur.fetchall()}
-        caps = {SHORT: capacity, LONG: max(1, math.floor(capacity * LONG_SHARE)), **lane_caps}
+        # Background jobs leave one edge slot free, so a file arriving meanwhile is not
+        # sent to RunPod for want of an edge.
+        caps = {SHORT: capacity, LONG: max(1, math.floor(capacity * LONG_SHARE)), BACKGROUND: capacity - 1,
+                **lane_caps}
         lane_free = {lane: caps.get(lane, capacity) - running.get(lane, 0) for lane in lanes}
         for c in candidates:
             if len(chosen) >= n:
@@ -340,6 +343,15 @@ def require_holder(request: Request):
     return request.headers.get("X-Instance-Id") or "app"
 
 
+def require_production(request: Request):
+    """The production server alone: other apps' tokens may not reach users' jobs or
+    quotas."""
+    holder = require_holder(request)
+    if request.state.app:
+        raise HTTPException(status_code=403, detail="production only")
+    return holder
+
+
 credits_api = APIRouter(prefix="/credits")
 
 VIEW = ("job_id, owner, lane, status, error, duration, progress, spec, "
@@ -417,7 +429,7 @@ def _view(row):
     return out
 
 
-def _register(payload, app):
+def _register(payload, app, own_token):
     job_id, owner = payload.get("job_id"), payload.get("owner")
     if not (isinstance(job_id, str) and JOB_ID.match(job_id)):
         raise HTTPException(status_code=400, detail="bad job_id")
@@ -430,7 +442,8 @@ def _register(payload, app):
     if not (0 < duration < 100 * 3600):
         raise HTTPException(status_code=400, detail="bad duration")
     byok = bool(payload.get("byok"))
-    background = bool(payload.get("background")) and not byok
+    # A server with a token of its own (galatz) has the edges' idle time only, never RunPod.
+    background = (bool(payload.get("background")) or own_token) and not byok
     lane = BYOK if byok else BACKGROUND if background else (SHORT if duration <= SHORT_SECONDS else LONG)
     max_running = max(1, min(int(payload.get("max_running") or 1), 50))
     charge = bool(payload.get("charge", True)) and not byok and not background
@@ -482,7 +495,7 @@ async def register(request: Request, holder: str = Depends(require_holder)):
     job_id was already registered; 402 {error: quota, remaining_seconds,
     wait_seconds} when the owner's weekly quota lacks the time; 429 when too many wait."""
     payload = await queue_api._json_body(request)
-    view, created = await run_in_threadpool(_register, payload, _app(request, payload))
+    view, created = await run_in_threadpool(_register, payload, _app(request, payload), bool(request.state.app))
     return JSONResponse(view, status_code=201 if created else 200)
 
 
@@ -623,7 +636,7 @@ def _cancel(job_id, owner):
 
 
 @credits_api.post("/cancel")
-async def cancel(request: Request, holder: str = Depends(require_holder)):
+async def cancel(request: Request, holder: str = Depends(require_production)):
     """{job_id, owner}: a waiting job is cancelled (and refunded) at once; a running one
     is told to stop through its holder's next heartbeat."""
     payload = await queue_api._json_body(request)
@@ -632,24 +645,26 @@ async def cancel(request: Request, holder: str = Depends(require_holder)):
     return {"state": await run_in_threadpool(_cancel, payload["job_id"], payload["owner"])}
 
 
-def _jobs(owner, ids):
+def _jobs(owner, ids, app):
+    # An app with a token of its own sees only its own jobs; production sees all.
+    mine, scope = ("AND coalesce(spec->>'app', '') = %s", (app,)) if app else ("", ())
     with db.pool().connection() as conn, conn.cursor() as cur:
         if ids:
-            cur.execute(f"SELECT {VIEW} FROM credit_jobs WHERE job_id = ANY(%s);", (ids,))
+            cur.execute(f"SELECT {VIEW} FROM credit_jobs WHERE job_id = ANY(%s) {mine};", (ids, *scope))
         else:
-            cur.execute(f"SELECT {VIEW} FROM credit_jobs WHERE owner = %s ORDER BY created_at DESC LIMIT 200;",
-                        (owner,))
+            cur.execute(f"SELECT {VIEW} FROM credit_jobs WHERE owner = %s {mine} ORDER BY created_at DESC LIMIT 200;",
+                        (owner, *scope))
         return _with_eta(cur, [_view(r) for r in cur.fetchall()])
 
 
 @credits_api.get("/jobs")
-async def jobs(owner: str = "", ids: str = "", holder: str = Depends(require_holder)):
+async def jobs(request: Request, owner: str = "", ids: str = "", holder: str = Depends(require_holder)):
     """An owner's jobs (?owner=), or specific ones (?ids=a,b), with queue position and
     eta_seconds for those waiting or running."""
     id_list = [i for i in ids.split(",") if i][:500]
     if not owner and not id_list:
         raise HTTPException(status_code=400, detail="owner or ids required")
-    return {"jobs": await run_in_threadpool(_jobs, owner, id_list)}
+    return {"jobs": await run_in_threadpool(_jobs, owner, id_list, request.state.app)}
 
 
 def _quota_view(bucket):
@@ -663,7 +678,7 @@ def _quota(owner):
 
 
 @credits_api.get("/quota")
-async def quota(owner: str, holder: str = Depends(require_holder)):
+async def quota(owner: str, holder: str = Depends(require_production)):
     return await run_in_threadpool(_quota, owner)
 
 
@@ -685,7 +700,7 @@ def _set_cap(payload):
 
 
 @credits_api.post("/quota")
-async def set_quota(request: Request, holder: str = Depends(require_holder)):
+async def set_quota(request: Request, holder: str = Depends(require_production)):
     """An owner's weekly cap, set by an admin of the app: {owner, cap_seconds} in place
     of everyone's (raising it gives them the difference at once), or cap_seconds null
     for everyone's again. Answers the bucket as GET /quota does."""

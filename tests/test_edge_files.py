@@ -3,9 +3,10 @@ the edges taking files less the reserve, edges before RunPod, tasks handed over 
 an edges credit only, voice messages before tasks, one task per idle edge, progress
 and segments back to the app's server, retried results, lapsed task leases taken by
 another edge, a lapsed credit going back to the edges, unclaimed tasks, background files
-(galatz's radio hours: the edges' idle time only, never RunPod), app servers granted
-only their own app's jobs, a server's own token binding it to its app, and the real edge running a file to completion (model
-stubbed) while taking no voice message.
+(galatz's radio hours: the edges' idle time only, one slot left free, never RunPod),
+app servers granted only their own app's jobs, a server's own token binding it to its
+app and keeping it from users' jobs and quotas, and the real edge running a file to
+completion (model stubbed) while taking no voice message.
 Against a throwaway Postgres; see tests/README.md."""
 
 import json
@@ -299,10 +300,19 @@ def main():
         check("a free edges slot goes to someone's own file before a background one",
               set(got) == {"own-3"} and got["own-3"]["pool"] == "edges", got)
         done(got["own-3"])
+        check("with a single edge slot, a background file leaves it free for a file arriving", wait() == {})
+        lease("gpu-3")  # three taking files: room for two
+        http("POST", "/credits/jobs", {"job_id": "bg-2", "owner": "s:u", "duration": 60, "background": True,
+                                       "max_running": 2})
         got = wait()
-        check("with no one's own file waiting, the background file gets the edges' idle slot",
-              set(got) == {"bg-1"} and got["bg-1"]["pool"] == "edges", got)
-        done(got["bg-1"])
+        check("with two, background files take one and leave the other free",
+              len(got) == 1 and set(got) <= {"bg-1", "bg-2"} and all(g["pool"] == "edges" for g in got.values()), got)
+        for g in got.values():
+            done(g)
+        got = wait()
+        check("...and the next one gets it once the first is done", len(got) == 1, got)
+        for g in got.values():
+            done(g)
 
         # --- app servers: each granted only its own app's jobs (staging beside production)
         st, _ = http("POST", "/credits/jobs", {"job_id": "stg-1", "owner": "g:s", "duration": 60, "charge": False,
@@ -333,13 +343,31 @@ def main():
                      token="galatz-token")
         app_of = q("SELECT spec->>'app' FROM credit_jobs WHERE job_id = 'gz-2'")
         check("...even one naming no app (production's)", st == 201 and app_of == [("galatz",)], (st, app_of))
-        http("POST", "/credits/cancel", {"job_id": "gz-2", "owner": "s:galatz"}, token="galatz-token")
+        lane = q("SELECT lane FROM credit_jobs WHERE job_id = 'gz-2'")
+        check("...and in the background lane though it asked for none: never RunPod", lane == [("file_background",)],
+              lane)
+        for path, body in (("/credits/cancel", {"job_id": "gz-2", "owner": "s:galatz"}),
+                           ("/credits/quota", {"owner": "g:p", "cap_seconds": 3600})):
+            st, _ = http("POST", path, body, token="galatz-token")
+            check(f"galatz's token may not POST {path} -> 403", st == 403, st)
+        st, _ = http("GET", "/credits/quota?owner=g:p", token="galatz-token")
+        check("...nor read a user's quota -> 403", st == 403, st)
+        http("POST", "/credits/cancel", {"job_id": "gz-2", "owner": "s:galatz"})
         register("prod-2", "g:p")
+        st, body = http("GET", "/credits/jobs?owner=g:p", token="galatz-token")
+        st2, body2 = http("GET", "/credits/jobs?ids=prod-2,gz-1", token="galatz-token")
+        check("galatz's token lists only galatz's jobs",
+              body["jobs"] == [] and [j["job_id"] for j in body2["jobs"]] == ["gz-1"], (body, body2))
         check("galatz's server is never granted production's jobs, naming no app",
               "prod-2" not in {g["job_id"] for g in gwait({"app": ""})})
         check("...and its background hour waits while a file of production's waits", gwait({}) == [])
         got = wait()
         check("production's server is never granted galatz's", set(got) == {"prod-2"}, got)
+        http("POST", "/credits/task", {"handle": got["prod-2"]["handle"],
+                                       "spec": {"url": "http://x/a.opus", "model": "m"}})
+        st, _ = http("GET", "/credits/task/prod-2", token="galatz-token")
+        st2, _ = http("GET", "/credits/task/prod-2")
+        check("galatz's token cannot read a user's task (its transcript) -> 404", (st, st2) == (404, 200), (st, st2))
         done(got["prod-2"])
         grants = {g["job_id"]: g for g in gwait({})}
         check("with no one's file waiting, galatz's hour gets an idle edge",
